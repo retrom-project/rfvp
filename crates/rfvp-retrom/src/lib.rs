@@ -1,0 +1,927 @@
+//! Retrom browser WASM runtime host for `rfvp` (FAVORITE FVP engine).
+//!
+//! Runs inside a dedicated Web Worker with:
+//! - Bounded synchronous Range Content I/O over SharedArrayBuffer (`rfvpReadAt`)
+//! - Native save overlay (`save/rfvp_s000.bin..rfvp_s999.bin` + `save/rfvp_global.bin`) synced
+//!   to Retrom `GAME_SAVE`
+//! - Hardware WebGL2 (`wgpu` on `OffscreenCanvas`) with automatic fallback to fast scanline CPU
+//!   software rendering (`SoftRenderer`)
+//! - Pure-Rust incremental streaming audio mixer (`symphonia`) bridged to an AudioWorklet
+//! - Self-drawn in-canvas modals for `ExitDialog` & legacy `SaveFile`/`LoadFile` (zero browser
+//!   `alert`/`prompt`/`confirm`)
+
+pub mod audio;
+pub mod overlay;
+pub mod present;
+pub mod vfs;
+
+use std::sync::Arc;
+
+use anyhow::Result;
+use js_sys::{Array, Uint8Array};
+use rfvp::font::Font;
+use rfvp::host_api::WallTime;
+use rfvp::rfvp_audio::AudioManager;
+use rfvp::script::global::GLOBAL;
+use rfvp::script::parser::Parser;
+use rfvp::subsystem::anzu_scene::AnzuScene;
+use rfvp::subsystem::components::syscalls::legacy::{
+    legacy_save_load_menu_visible, take_pending_save_load_request,
+};
+use rfvp::subsystem::components::syscalls::utils::take_pending_exit_dialog_request;
+use rfvp::subsystem::global_savedata::{save_global_savedata_v1, try_load_global_savedata_v1};
+use rfvp::subsystem::resources::input_manager::KeyCode as FvpKeyCode;
+use rfvp::subsystem::resources::motion_manager::DissolveType;
+use rfvp::subsystem::resources::thread_manager::ThreadManager;
+use rfvp::subsystem::resources::vfs::Vfs;
+use rfvp::subsystem::resources::window::Window as EngineWindow;
+use rfvp::subsystem::save_state::SaveStateSnapshotV1;
+use rfvp::subsystem::world::GameData;
+use rfvp::vm_runner::VmRunner;
+use wasm_bindgen::prelude::*;
+
+use crate::audio::WebAudioBackend;
+use crate::overlay::{ExitConfirmModal, ExitOutcome, LegacySaveLoadModal};
+use crate::present::WebPresenter;
+use crate::vfs::{select_script, RemoteReader, RemoteStorage, SaveOverlayStorage, WasmRemoteReader};
+
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen]
+extern "C" {
+    #[wasm_bindgen(js_name = rfvpWallTime)]
+    fn js_wall_time() -> js_sys::Uint16Array;
+}
+
+#[cfg(target_arch = "wasm32")]
+fn current_wall_time() -> WallTime {
+    let arr = js_wall_time();
+    if arr.length() >= 6 {
+        let mut buf = [0u16; 6];
+        arr.copy_to(&mut buf);
+        WallTime {
+            year: buf[0],
+            month: buf[1] as u8,
+            day: buf[2] as u8,
+            day_of_week: buf[3] as u8,
+            hour: buf[4] as u8,
+            minute: buf[5] as u8,
+        }
+    } else {
+        WallTime {
+            year: 2026,
+            month: 1,
+            day: 1,
+            day_of_week: 4,
+            hour: 0,
+            minute: 0,
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn current_wall_time() -> WallTime {
+    WallTime {
+        year: 2026,
+        month: 1,
+        day: 1,
+        day_of_week: 4,
+        hour: 0,
+        minute: 0,
+    }
+}
+
+pub fn map_dom_key(code: &str) -> Option<FvpKeyCode> {
+    match code {
+        "ShiftLeft" | "ShiftRight" => Some(FvpKeyCode::Shift),
+        "ControlLeft" | "ControlRight" => Some(FvpKeyCode::Ctrl),
+        "Escape" => Some(FvpKeyCode::Esc),
+        "Enter" | "NumpadEnter" => Some(FvpKeyCode::Enter),
+        "Space" => Some(FvpKeyCode::Space),
+        "ArrowUp" => Some(FvpKeyCode::UpArrow),
+        "ArrowDown" => Some(FvpKeyCode::DownArrow),
+        "ArrowLeft" => Some(FvpKeyCode::LeftArrow),
+        "ArrowRight" => Some(FvpKeyCode::RightArrow),
+        "Tab" => Some(FvpKeyCode::Tab),
+        "F1" => Some(FvpKeyCode::F1),
+        "F2" => Some(FvpKeyCode::F2),
+        "F3" => Some(FvpKeyCode::F3),
+        "F4" => Some(FvpKeyCode::F4),
+        "F5" => Some(FvpKeyCode::F5),
+        "F6" => Some(FvpKeyCode::F6),
+        "F7" => Some(FvpKeyCode::F7),
+        "F8" => Some(FvpKeyCode::F8),
+        "F9" => Some(FvpKeyCode::F9),
+        "F10" => Some(FvpKeyCode::F10),
+        "F11" => Some(FvpKeyCode::F11),
+        "F12" => Some(FvpKeyCode::F12),
+        _ => None,
+    }
+}
+
+pub struct RfvpSession {
+    game_data: Box<GameData>,
+    parser: Parser,
+    vm: VmRunner,
+    scene: AnzuScene,
+    audio: WebAudioBackend,
+    presenter: WebPresenter,
+    exit_modal: ExitConfirmModal,
+    legacy_modal: LegacySaveLoadModal,
+    builtin_exit_ui_enabled: bool,
+    last_now_ms: Option<f64>,
+    paused: bool,
+    exited: bool,
+    last_dissolve_type: DissolveType,
+    last_dissolve2_transitioning: bool,
+    cursor_x: i32,
+    cursor_y: i32,
+    pressed_keys: Vec<FvpKeyCode>,
+    pressed_mouse: [bool; 2],
+    last_global_save_hash: Option<u64>,
+}
+
+fn fnv1a(bytes: &[u8]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+impl RfvpSession {
+    pub fn create(
+        files: Vec<(String, u64)>,
+        restored_saves: Vec<(String, Vec<u8>)>,
+        font_bytes: Vec<u8>,
+        text_encoding: &str,
+        sample_rate: u32,
+        reader: Arc<dyn RemoteReader>,
+        save_storage: Arc<SaveOverlayStorage>,
+        #[cfg(target_arch = "wasm32")] canvas: JsValue,
+    ) -> Result<Self> {
+        let default_font = Font::from_vec(font_bytes)
+            .map_err(|e| anyhow::anyhow!("invalid default font bytes: {e}"))?;
+
+        let storage = Arc::new(RemoteStorage::new(files, reader));
+        let selected = select_script(&storage, text_encoding)?;
+        let nls = selected.nls;
+        let parser = Parser::from_bytes(selected.bytes, nls)?;
+        let size = parser.get_screen_size();
+
+        let vfs = Vfs::from_dir(nls, storage.clone())?;
+
+        let entry_point = parser.get_entry_point();
+        let non_volatile = parser.get_non_volatile_global_count();
+        let volatile = parser.get_volatile_global_count();
+        GLOBAL.lock().unwrap().init_with(non_volatile, volatile);
+
+        let audio = WebAudioBackend::new(sample_rate);
+        let audio_manager = Arc::new(AudioManager::with_backend(Box::new(audio.clone())));
+
+        let mut game_data = Box::new(GameData::default());
+        game_data.set_audio_manager(audio_manager);
+        game_data.set_vfs(vfs);
+        game_data.set_nls(nls);
+        game_data.set_can_fullscreen(false);
+        game_data.set_window(EngineWindow::new(size, 1.0));
+        game_data.motion_manager_mut().text_manager_mut().set_hidpi_enabled(false);
+        game_data.fontface_manager_mut().set_default_font(default_font.clone());
+        game_data
+            .fontface_manager_mut()
+            .load_fonts_from_storage(storage.as_ref());
+        let _ = game_data.fontface_manager_mut().init_fontface();
+
+        game_data
+            .save_manager_mut()
+            .set_storage(Some(save_storage));
+        let _ = try_load_global_savedata_v1(&mut game_data);
+        let _ = game_data.save_manager_mut().refresh_all_savedata(nls);
+
+        let builtin_exit_ui_enabled = parser
+            .get_all_syscalls()
+            .values()
+            .any(|sc| sc.name == "ConfigEtc");
+
+        let mut tm = ThreadManager::new();
+        tm.start_main(entry_point);
+        let vm = VmRunner::new(tm);
+
+        let _ = restored_saves;
+
+        #[cfg(target_arch = "wasm32")]
+        let presenter = WebPresenter::new(size, canvas);
+        #[cfg(not(target_arch = "wasm32"))]
+        let presenter = WebPresenter::new(size);
+
+        Ok(Self {
+            game_data,
+            parser,
+            vm,
+            scene: AnzuScene::new(),
+            audio,
+            presenter,
+            exit_modal: ExitConfirmModal::new(default_font.clone()),
+            legacy_modal: LegacySaveLoadModal::new(default_font),
+            builtin_exit_ui_enabled,
+            last_now_ms: None,
+            paused: false,
+            exited: false,
+            last_dissolve_type: DissolveType::None,
+            last_dissolve2_transitioning: false,
+            cursor_x: 0,
+            cursor_y: 0,
+            pressed_keys: Vec::new(),
+            pressed_mouse: [false; 2],
+            last_global_save_hash: None,
+        })
+    }
+
+    pub fn width(&self) -> u32 {
+        self.presenter.width()
+    }
+
+    pub fn height(&self) -> u32 {
+        self.presenter.height()
+    }
+
+    pub fn uses_gpu(&self) -> bool {
+        self.presenter.uses_gpu()
+    }
+
+    pub fn frame_seq(&self) -> u32 {
+        self.presenter.frame_seq()
+    }
+
+    pub fn present_pixels(&self) -> &[u8] {
+        self.presenter.present_pixels()
+    }
+
+    pub fn is_gpu_context_lost(&self) -> bool {
+        self.presenter.is_gpu_context_lost()
+    }
+
+    pub fn on_gpu_context_lost(&mut self) {
+        self.presenter.on_gpu_context_lost();
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub fn recover_gpu_context(&mut self, canvas: JsValue) -> bool {
+        self.presenter.recover_gpu_context(canvas)
+    }
+
+    pub fn render_audio(&self, out: &mut [f32]) {
+        self.audio.render_audio(out);
+    }
+
+    pub fn pause(&mut self) {
+        self.paused = true;
+        self.last_now_ms = None;
+        self.audio.set_paused(true);
+        self.release_all_inputs();
+    }
+
+    pub fn resume(&mut self) {
+        self.paused = false;
+        self.last_now_ms = None;
+        self.audio.set_paused(false);
+    }
+
+    pub fn flush_global_save(&mut self) {
+        if let Ok(bytes) = rfvp::subsystem::global_savedata::encode_global_savedata_v1(&self.game_data)
+        {
+            let hash = fnv1a(&bytes);
+            if self.last_global_save_hash != Some(hash) {
+                if save_global_savedata_v1(&self.game_data).is_ok() {
+                    self.last_global_save_hash = Some(hash);
+                }
+            }
+        }
+    }
+
+    pub fn set_cursor(&mut self, x: i32, y: i32, inside: bool) {
+        let w = self.width().max(1) as i32;
+        let h = self.height().max(1) as i32;
+        let cx = x.clamp(0, w - 1);
+        let cy = y.clamp(0, h - 1);
+        self.cursor_x = cx;
+        self.cursor_y = cy;
+        if self.exit_modal.handle_cursor(cx, cy, (self.width(), self.height())) {
+            return;
+        }
+        if self.legacy_modal.handle_cursor(cx, cy, (self.width(), self.height())) {
+            return;
+        }
+        self.game_data.inputs_manager_mut().notify_mouse_move(cx, cy);
+        self.game_data.inputs_manager_mut().set_mouse_in(inside);
+    }
+
+    pub fn set_cursor_leave(&mut self) {
+        self.game_data.inputs_manager_mut().set_mouse_in(false);
+    }
+
+    pub fn set_pointer_button(&mut self, button: i32, pressed: bool) {
+        let size = (self.width(), self.height());
+        if self.exit_modal.handle_pointer(button, pressed, self.cursor_x, self.cursor_y, size) {
+            if let Some(outcome) = self.exit_modal.take_outcome() {
+                self.apply_exit_outcome(outcome);
+            }
+            return;
+        }
+        if self.legacy_modal.handle_pointer(
+            button,
+            pressed,
+            self.cursor_x,
+            self.cursor_y,
+            size,
+            &mut self.game_data,
+        ) {
+            return;
+        }
+        let (slot, code) = match button {
+            0 => (0usize, FvpKeyCode::MouseLeft),
+            2 => (1usize, FvpKeyCode::MouseRight),
+            _ => return,
+        };
+        if pressed {
+            self.pressed_mouse[slot] = true;
+            self.game_data.inputs_manager_mut().notify_mouse_down(code);
+        } else {
+            self.pressed_mouse[slot] = false;
+            self.game_data.inputs_manager_mut().notify_mouse_up(code);
+        }
+    }
+
+    pub fn wheel(&mut self, delta: i32) {
+        if self.exit_modal.is_active() || self.legacy_modal.is_active() {
+            return;
+        }
+        self.game_data.inputs_manager_mut().notify_mouse_wheel(delta);
+    }
+
+    pub fn set_key(&mut self, code: &str, pressed: bool, repeat: bool) {
+        if self.exit_modal.handle_key(code, pressed) {
+            if let Some(outcome) = self.exit_modal.take_outcome() {
+                self.apply_exit_outcome(outcome);
+            }
+            return;
+        }
+        if self.legacy_modal.handle_key(code, pressed, &mut self.game_data) {
+            return;
+        }
+        let Some(fvp_key) = map_dom_key(code) else {
+            return;
+        };
+        if pressed {
+            if !self.pressed_keys.contains(&fvp_key) {
+                self.pressed_keys.push(fvp_key.clone());
+            }
+            self.game_data
+                .inputs_manager_mut()
+                .notify_keycode_down(fvp_key, repeat);
+        } else {
+            self.pressed_keys.retain(|k| k != &fvp_key);
+            self.game_data
+                .inputs_manager_mut()
+                .notify_keycode_up(fvp_key);
+        }
+    }
+
+    pub fn release_all_inputs(&mut self) {
+        let keys: Vec<FvpKeyCode> = self.pressed_keys.drain(..).collect();
+        for key in keys {
+            self.game_data.inputs_manager_mut().notify_keycode_up(key);
+        }
+        if self.pressed_mouse[0] {
+            self.pressed_mouse[0] = false;
+            self.game_data
+                .inputs_manager_mut()
+                .notify_mouse_up(FvpKeyCode::MouseLeft);
+        }
+        if self.pressed_mouse[1] {
+            self.pressed_mouse[1] = false;
+            self.game_data
+                .inputs_manager_mut()
+                .notify_mouse_up(FvpKeyCode::MouseRight);
+        }
+    }
+
+    fn apply_exit_outcome(&mut self, outcome: ExitOutcome) {
+        match outcome {
+            ExitOutcome::Confirmed => {
+                self.flush_global_save();
+                self.game_data.set_halt(false);
+                if self.game_data.get_close_immediate() {
+                    self.game_data.set_game_should_exit(true);
+                    self.game_data.set_main_thread_exited(true);
+                    self.exited = true;
+                } else {
+                    self.game_data.set_close_pending(true);
+                }
+            }
+            ExitOutcome::Cancelled => {
+                self.game_data.set_halt(false);
+            }
+        }
+    }
+
+    fn process_pending_saves(&mut self) {
+        let nls = self.game_data.get_nls();
+        // 1. Commit already-prepared local_saved if SaveWrite(slot) arrived.
+        if let Ok(true) = self
+            .game_data
+            .save_manager_mut()
+            .try_commit_local_savedata(nls)
+        {
+            self.game_data.save_manager_mut().consume_save_write_result();
+            self.flush_global_save();
+        }
+
+        // 2. Capture frame thumbnail + VM state if SaveCreate(3) or fallback SaveWrite requested it.
+        if let Some((slot, thumb_w, thumb_h)) = self.game_data.save_manager().pending_save_capture()
+        {
+            let thumb_rgba = self.presenter.capture_thumbnail(
+                self.game_data.motion_manager(),
+                thumb_w,
+                thumb_h,
+            );
+            self.game_data
+                .save_manager_mut()
+                .set_wall_time(Some(current_wall_time()));
+            if !self.game_data.save_manager().has_pending_vm_snapshot() {
+                let vm_snap = self.vm.thread_manager().capture_snapshot_v1();
+                self.game_data
+                    .save_manager_mut()
+                    .set_pending_vm_snapshot(vm_snap);
+            }
+            let state_snap = SaveStateSnapshotV1::capture(&mut self.game_data);
+
+            if slot == u32::MAX {
+                let _ = self.game_data.save_manager_mut().finalize_local_savedata_prepare(
+                    nls,
+                    thumb_w,
+                    thumb_h,
+                    &thumb_rgba,
+                    Some(&state_snap),
+                );
+                if let Ok(true) = self
+                    .game_data
+                    .save_manager_mut()
+                    .try_commit_local_savedata(nls)
+                {
+                    self.game_data.save_manager_mut().consume_save_write_result();
+                    self.flush_global_save();
+                }
+            } else {
+                if self
+                    .game_data
+                    .save_manager_mut()
+                    .finalize_save_write(nls, thumb_w, thumb_h, &thumb_rgba, Some(&state_snap))
+                    .is_ok()
+                {
+                    self.game_data.save_manager_mut().consume_save_write_result();
+                    self.flush_global_save();
+                }
+            }
+        }
+    }
+
+    pub fn prepare_screenshot(&mut self) {
+        self.presenter
+            .prepare_screenshot(&self.game_data, &self.exit_modal, &self.legacy_modal);
+    }
+
+    /// Advance one frame. Returns `1` when the game exited cleanly, `0` otherwise.
+    pub fn step(&mut self, now_ms: f64) -> i32 {
+        if self.exited {
+            return 1;
+        }
+        if self.paused {
+            return 0;
+        }
+
+        let dt_ms = match self.last_now_ms {
+            Some(prev) => {
+                let delta = (now_ms - prev).clamp(1.0, 50.0);
+                delta.round() as u64
+            }
+            None => 16,
+        };
+        self.last_now_ms = Some(now_ms);
+
+        // Check pending exit dialog and legacy save/load dialog requests.
+        if take_pending_exit_dialog_request() {
+            if self.builtin_exit_ui_enabled {
+                self.exit_modal.open();
+            } else {
+                self.apply_exit_outcome(ExitOutcome::Confirmed);
+            }
+        }
+        if let Some(req) = take_pending_save_load_request() {
+            self.legacy_modal.open(req, &mut self.game_data);
+        }
+        if self.legacy_modal.is_active() && !legacy_save_load_menu_visible() {
+            self.legacy_modal.close();
+        }
+        let modal_open = self.exit_modal.is_active() || self.legacy_modal.is_active();
+        if modal_open {
+            self.game_data.set_halt(true);
+        }
+
+        self.game_data
+            .timer_manager_mut()
+            .tick(dt_ms.min(u32::MAX as u64) as u32);
+        self.game_data.inputs_manager_mut().begin_frame();
+
+        // Advance inline movie playback (runs even while VM is halted for modal movies).
+        let video_failed = {
+            let (vmgr, motion) = self.game_data.video_and_motion_mut();
+            vmgr.tick_with_dt(motion, Some(dt_ms.min(u32::MAX as u64) as u32))
+                .is_err()
+        };
+        if video_failed {
+            let (vmgr, motion) = self.game_data.video_and_motion_mut();
+            vmgr.stop(motion);
+            self.game_data.set_halt(false);
+        }
+
+        // Detect dissolve completions from the prior frame before ticking VM.
+        let cur_dissolve = self.game_data.motion_manager().get_dissolve_type();
+        let mut notify_dissolve_done = (self.last_dissolve_type != DissolveType::None
+            && self.last_dissolve_type != DissolveType::Static)
+            && (cur_dissolve == DissolveType::None || cur_dissolve == DissolveType::Static);
+        let cur_dissolve2 = self.game_data.motion_manager().is_dissolve2_transitioning();
+        if self.last_dissolve2_transitioning && !cur_dissolve2 {
+            notify_dissolve_done = true;
+        }
+        self.last_dissolve2_transitioning = cur_dissolve2;
+        self.last_dissolve_type = cur_dissolve;
+
+        self.game_data.set_current_thread(0);
+        if self.game_data.get_halt()
+            && !modal_open
+            && !self.game_data.video_manager().is_modal_active()
+        {
+            self.game_data.set_halt(false);
+        }
+
+        if notify_dissolve_done && !modal_open {
+            let _ = self.vm.tick(&mut self.game_data, &mut self.parser, 0);
+        }
+
+        if !modal_open {
+            let _ = self.vm.tick(&mut self.game_data, &mut self.parser, dt_ms);
+            self.scene.update_after_vm(&mut self.game_data, dt_ms);
+        }
+        self.game_data.set_current_thread(0);
+
+        // Process pending saves BEFORE rendering the new frame (matches desktop SaveCreate(3)
+        // capturing the scene frame shown before the save menu overlay appears).
+        self.process_pending_saves();
+
+        // Render scene + any active in-canvas modal overlay.
+        self.presenter
+            .render_frame(&self.game_data, &self.exit_modal, &self.legacy_modal);
+
+        if (self.game_data.get_lock_scripter() && self.game_data.get_main_thread_exited())
+            || self.exited
+        {
+            self.flush_global_save();
+            self.exited = true;
+            return 1;
+        }
+        0
+    }
+}
+
+#[wasm_bindgen]
+pub struct WebEngine {
+    session: RfvpSession,
+}
+
+#[wasm_bindgen]
+impl WebEngine {
+    #[wasm_bindgen(constructor)]
+    pub fn new(
+        files_js: Array,
+        saves_js: Array,
+        font_bytes: &[u8],
+        text_encoding: &str,
+        sample_rate: u32,
+        canvas: JsValue,
+    ) -> Result<WebEngine, JsValue> {
+        #[cfg(target_arch = "wasm32")]
+        console_error_panic_hook::set_once();
+
+        let mut files = Vec::with_capacity(files_js.length() as usize);
+        for item in files_js.iter() {
+            let pair = Array::from(&item);
+            let path = pair
+                .get(0)
+                .as_string()
+                .ok_or_else(|| JsValue::from_str("RFVP_FILE_ENTRY_INVALID"))?;
+            let size = pair
+                .get(1)
+                .as_f64()
+                .ok_or_else(|| JsValue::from_str("RFVP_FILE_SIZE_INVALID"))?;
+            if !size.is_finite() || size < 0.0 {
+                return Err(JsValue::from_str("RFVP_FILE_SIZE_INVALID"));
+            }
+            files.push((path, size as u64));
+        }
+
+        let mut restored_saves = Vec::with_capacity(saves_js.length() as usize);
+        for item in saves_js.iter() {
+            let pair = Array::from(&item);
+            let path = pair
+                .get(0)
+                .as_string()
+                .ok_or_else(|| JsValue::from_str("RFVP_SAVE_ENTRY_INVALID"))?;
+            let bytes = Uint8Array::new(&pair.get(1)).to_vec();
+            restored_saves.push((path, bytes));
+        }
+
+        let save_storage = Arc::new(SaveOverlayStorage::new_wasm(restored_saves.clone()));
+        let reader: Arc<dyn RemoteReader> = Arc::new(WasmRemoteReader);
+
+        #[cfg(target_arch = "wasm32")]
+        let session = RfvpSession::create(
+            files,
+            restored_saves,
+            font_bytes.to_vec(),
+            text_encoding,
+            sample_rate,
+            reader,
+            save_storage,
+            canvas,
+        )
+        .map_err(|e| JsValue::from_str(&format!("RFVP_BOOT_FAILED: {e:#}")))?;
+
+        #[cfg(not(target_arch = "wasm32"))]
+        let session = {
+            let _ = canvas;
+            RfvpSession::create(
+                files,
+                restored_saves,
+                font_bytes.to_vec(),
+                text_encoding,
+                sample_rate,
+                reader,
+                save_storage,
+            )
+            .map_err(|e| JsValue::from_str(&format!("RFVP_BOOT_FAILED: {e:#}")))?
+        };
+
+        Ok(Self { session })
+    }
+
+    pub fn step(&mut self, now_ms: f64) -> i32 {
+        self.session.step(now_ms)
+    }
+
+    pub fn render_audio(&self, out: &mut [f32]) {
+        self.session.render_audio(out);
+    }
+
+    pub fn width(&self) -> u32 {
+        self.session.width()
+    }
+
+    pub fn height(&self) -> u32 {
+        self.session.height()
+    }
+
+    pub fn uses_gpu(&self) -> bool {
+        self.session.uses_gpu()
+    }
+
+    pub fn frame_seq(&self) -> u32 {
+        self.session.frame_seq()
+    }
+
+    pub fn frame_width(&self) -> u32 {
+        self.session.width()
+    }
+
+    pub fn frame_height(&self) -> u32 {
+        self.session.height()
+    }
+
+    pub fn frame_ptr(&self) -> *const u8 {
+        self.session.present_pixels().as_ptr()
+    }
+
+    pub fn frame_len(&self) -> usize {
+        self.session.present_pixels().len()
+    }
+
+    pub fn prepare_screenshot(&mut self) {
+        self.session.prepare_screenshot();
+    }
+
+    pub fn screenshot_width(&self) -> u32 {
+        self.session.width()
+    }
+
+    pub fn screenshot_height(&self) -> u32 {
+        self.session.height()
+    }
+
+    pub fn screenshot_ptr(&self) -> *const u8 {
+        self.session.present_pixels().as_ptr()
+    }
+
+    pub fn screenshot_len(&self) -> usize {
+        self.session.present_pixels().len()
+    }
+
+    pub fn set_cursor(&mut self, x: i32, y: i32, inside: bool) {
+        self.session.set_cursor(x, y, inside);
+    }
+
+    pub fn set_cursor_leave(&mut self) {
+        self.session.set_cursor_leave();
+    }
+
+    pub fn set_pointer_button(&mut self, button: i32, pressed: bool) {
+        self.session.set_pointer_button(button, pressed);
+    }
+
+    pub fn wheel(&mut self, delta: i32) {
+        self.session.wheel(delta);
+    }
+
+    pub fn set_key(&mut self, code: &str, pressed: bool, repeat: bool) {
+        self.session.set_key(code, pressed, repeat);
+    }
+
+    pub fn release_all_inputs(&mut self) {
+        self.session.release_all_inputs();
+    }
+
+    pub fn pause(&mut self) {
+        self.session.pause();
+    }
+
+    pub fn resume(&mut self) {
+        self.session.resume();
+    }
+
+    pub fn flush_global_save(&mut self) {
+        self.session.flush_global_save();
+    }
+
+    pub fn is_gpu_context_lost(&self) -> bool {
+        self.session.is_gpu_context_lost()
+    }
+
+    pub fn on_gpu_context_lost(&mut self) {
+        self.session.on_gpu_context_lost();
+    }
+
+    pub fn recover_gpu_context(&mut self, canvas: JsValue) -> bool {
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.session.recover_gpu_context(canvas)
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let _ = canvas;
+            false
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::vfs::{detect_script_encoding, is_valid_hcb_bytes, select_script, RemoteStorage};
+    use rfvp::script::parser::Nls;
+    use std::collections::HashMap;
+
+    struct MemReader(HashMap<u32, Vec<u8>>);
+
+    impl RemoteReader for MemReader {
+        fn read_exact(&self, file_id: u32, offset: u64, out: &mut [u8]) -> Result<()> {
+            let data = self
+                .0
+                .get(&file_id)
+                .ok_or_else(|| anyhow::anyhow!("missing file {file_id}"))?;
+            let start = offset as usize;
+            let end = start + out.len();
+            if end > data.len() {
+                anyhow::bail!("out of bounds");
+            }
+            out.copy_from_slice(&data[start..end]);
+            Ok(())
+        }
+    }
+
+    fn build_synthetic_hcb(title_bytes: &[u8], body_strings: &[&[u8]]) -> Vec<u8> {
+        let mut code = Vec::new();
+        // Placeholder for sys_desc_offset (4 bytes)
+        code.extend_from_slice(&0u32.to_le_bytes());
+        let entry = code.len() as u32;
+        // InitStack(0, 0)
+        code.push(0x01);
+        code.push(0);
+        code.push(0);
+        // PushString literals
+        for s in body_strings {
+            code.push(0x0e);
+            code.push((s.len() + 1) as u8);
+            code.extend_from_slice(s);
+            code.push(0);
+            code.push(0x00); // nop
+        }
+        // Ret
+        code.push(0x04);
+
+        let sys_off = code.len() as u32;
+        code[0..4].copy_from_slice(&sys_off.to_le_bytes());
+
+        // sys_desc
+        code.extend_from_slice(&entry.to_le_bytes());
+        code.extend_from_slice(&4u16.to_le_bytes()); // non_volatile
+        code.extend_from_slice(&4u16.to_le_bytes()); // volatile
+        code.push(8u8); // 1280x720
+        code.push(0u8);
+        code.push((title_bytes.len() + 1) as u8);
+        code.extend_from_slice(title_bytes);
+        code.push(0);
+        // 1 syscall: SaveWrite(1)
+        code.extend_from_slice(&1u16.to_le_bytes());
+        code.push(1u8);
+        let sc = b"SaveWrite\0";
+        code.push(sc.len() as u8);
+        code.extend_from_slice(sc);
+        // custom_syscall_count = 0
+        code.extend_from_slice(&0u16.to_le_bytes());
+        code
+    }
+
+    #[test]
+    fn validates_and_detects_bch_gbk_vs_hcb_sjis() {
+        let (sjis_title, _, _) = encoding_rs::SHIFT_JIS.encode("星空のメモリア");
+        let (sjis_line, _, _) = encoding_rs::SHIFT_JIS.encode("おはようございます。今日もいい天気ですね。");
+        let hcb = build_synthetic_hcb(&sjis_title, &[&sjis_line]);
+
+        let (gbk_title, _, _) = encoding_rs::GBK.encode("星空的记忆 永恒之心");
+        let (gbk_line, _, _) = encoding_rs::GBK.encode("今天天气真不错，一起去天文台看星星吧。");
+        let bch = build_synthetic_hcb(&gbk_title, &[&gbk_line]);
+
+        assert!(is_valid_hcb_bytes(&hcb));
+        assert!(is_valid_hcb_bytes(&bch));
+        assert_eq!(detect_script_encoding(&hcb), Nls::ShiftJIS);
+        assert_eq!(detect_script_encoding(&bch), Nls::GBK);
+
+        let mut data = HashMap::new();
+        data.insert(0u32, hcb.clone());
+        data.insert(1u32, bch.clone());
+        let storage = RemoteStorage::new(
+            vec![
+                ("game.hcb".to_string(), hcb.len() as u64),
+                ("game_cn.bch".to_string(), bch.len() as u64),
+            ],
+            Arc::new(MemReader(data)),
+        );
+
+        let auto_sel = select_script(&storage, "auto").unwrap();
+        assert_eq!(auto_sel.path, "game_cn.bch");
+        assert_eq!(auto_sel.nls, Nls::GBK);
+
+        let gbk_sel = select_script(&storage, "gbk").unwrap();
+        assert_eq!(gbk_sel.path, "game_cn.bch");
+        assert_eq!(gbk_sel.nls, Nls::GBK);
+
+        let sjis_sel = select_script(&storage, "sjis").unwrap();
+        assert_eq!(sjis_sel.path, "game.hcb");
+        assert_eq!(sjis_sel.nls, Nls::ShiftJIS);
+    }
+
+    #[test]
+    fn save_overlay_round_trips_slots_and_global_save() {
+        use rfvp::host_api::RfvpStorage;
+        let overlay = SaveOverlayStorage::new_memory(vec![]);
+        overlay.write("save/rfvp_s000.bin", b"quick-slot-0").unwrap();
+        overlay.write("save/rfvp_s001.bin", b"std-slot-1").unwrap();
+        overlay.write("save/rfvp_global.bin", b"global-flags").unwrap();
+
+        let listed = overlay.list("save").unwrap();
+        assert_eq!(listed.len(), 3);
+        assert_eq!(overlay.read("save/rfvp_s000.bin").unwrap(), b"quick-slot-0");
+
+        let restored = SaveOverlayStorage::new_memory(overlay.snapshot().into_iter().collect());
+        assert_eq!(restored.read("save/rfvp_s001.bin").unwrap(), b"std-slot-1");
+        assert_eq!(restored.read("save/rfvp_global.bin").unwrap(), b"global-flags");
+    }
+
+    #[test]
+    fn software_renderer_probe_rejects_swiftshader() {
+        assert!(present::is_software_renderer_name(
+            "ANGLE (Google, Vulkan 1.3.0 (SwiftShader Device (Subzero) (0x0000C0DE)))"
+        ));
+        assert!(present::is_software_renderer_name("Mesa llvmpipe"));
+        assert!(!present::is_software_renderer_name("NVIDIA GeForce RTX 4090"));
+    }
+}

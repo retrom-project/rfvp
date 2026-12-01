@@ -105,6 +105,14 @@ impl MotionManager {
         &self.textures
     }
 
+    pub fn color_manager(&self) -> &ColorManager {
+        &self.color_manager
+    }
+
+    pub fn text_manager_mut(&mut self) -> &mut TextManager {
+        &mut self.text_manager
+    }
+
     pub fn take_pending_gpu_graph_unloads(&mut self) -> Vec<u16> {
         std::mem::take(&mut self.pending_gpu_graph_unloads)
     }
