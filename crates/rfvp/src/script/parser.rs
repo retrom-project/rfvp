@@ -89,6 +89,7 @@ pub struct Parser {
     window: core::cell::UnsafeCell<FetchWindow>,
     pub nls: Nls,
     pub sys_desc_offset: u32,
+    pub sys_desc_end: u32,
     /// entry point (offset) of the script
     pub entry_point: u32,
     pub non_volatile_global_count: u16,
@@ -167,6 +168,7 @@ impl Parser {
                 buffer,
                 nls,
                 sys_desc_offset: 0,
+                sys_desc_end: 0,
                 entry_point: 0,
                 non_volatile_global_count: 0,
                 volatile_global_count: 0,
@@ -210,6 +212,7 @@ impl Parser {
             window: core::cell::UnsafeCell::new(FetchWindow { start: 0, len: 0, bytes: [0; 32] }),
             nls,
             sys_desc_offset: 0,
+            sys_desc_end: 0,
             entry_point: 0,
             non_volatile_global_count: 0,
             volatile_global_count: 0,
@@ -466,6 +469,8 @@ impl Parser {
         }
 
         self.custom_syscall_count = self.read_u16(off)?;
+        off += size_of::<u16>();
+        self.sys_desc_end = off as u32;
         uefi_parser_stage!(
             "[UEFI] Parser::parser custom_syscall_count={}",
             self.custom_syscall_count
@@ -478,7 +483,19 @@ impl Parser {
     }
 
     pub fn is_code_area(&self, addr: u32) -> bool {
-        addr >= 4 && addr < self.sys_desc_offset
+        if addr < 4 {
+            return false;
+        }
+        if addr < self.sys_desc_offset {
+            return true;
+        }
+        #[cfg(not(feature = "old_school"))]
+        let total_len = self.buffer.len();
+        #[cfg(feature = "old_school")]
+        let total_len = self.source.len();
+        self.sys_desc_end > self.sys_desc_offset
+            && addr >= self.sys_desc_end
+            && (addr as usize) < total_len
     }
 
     pub fn get_syscall(&self, id: u16) -> Option<&Syscall> {

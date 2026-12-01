@@ -363,6 +363,18 @@ impl VfsFile {
                     .get(&name.to_ascii_lowercase())
                     .and_then(|real| self.entries.get(real))
             })
+            .or_else(|| {
+                for alt in legacy_encoding_equivalents(name) {
+                    if let Some(entry) = self.entries.get(&alt).or_else(|| {
+                        self.lowercase
+                            .get(&alt.to_ascii_lowercase())
+                            .and_then(|real| self.entries.get(real))
+                    }) {
+                        return Some(entry);
+                    }
+                }
+                None
+            })
             .cloned();
         let ent = found
             .ok_or_else(|| anyhow!("file not found in host pack {}: {}", self.folder_name, name))?;

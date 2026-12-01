@@ -20,7 +20,7 @@ use std::sync::Arc;
 use anyhow::Result;
 use js_sys::{Array, Uint8Array};
 use rfvp::font::Font;
-use rfvp::host_api::WallTime;
+use rfvp::host_api::{RfvpStorage, WallTime};
 use rfvp::rfvp_audio::AudioManager;
 use rfvp::script::global::GLOBAL;
 use rfvp::script::parser::Parser;
@@ -187,9 +187,27 @@ impl RfvpSession {
         game_data.set_window(EngineWindow::new(size, 1.0));
         game_data.motion_manager_mut().text_manager_mut().set_hidpi_enabled(false);
         game_data.fontface_manager_mut().set_default_font(default_font.clone());
-        game_data
-            .fontface_manager_mut()
-            .load_fonts_from_storage(storage.as_ref());
+        // Only eagerly load small bundled game fonts (<= 4 MiB) so cold ON_DEMAND launch
+        // does not transfer 20+ MiB CJK desktop fonts already covered by the verified OFL font.
+        for dir in ["font", "fonts"] {
+            if let Ok(names) = storage.list(dir) {
+                for name in names {
+                    let lower = name.to_ascii_lowercase();
+                    if !lower.ends_with(".ttf") && !lower.ends_with(".otf") {
+                        continue;
+                    }
+                    let rel = format!("{dir}/{name}");
+                    if storage
+                        .entry_size(&rel)
+                        .is_some_and(|size| size > 0 && size <= 4 * 1024 * 1024)
+                    {
+                        if let Ok(bytes) = storage.read(&rel) {
+                            game_data.fontface_manager_mut().add_font_bytes(&name, bytes);
+                        }
+                    }
+                }
+            }
+        }
         let _ = game_data.fontface_manager_mut().init_fontface();
 
         game_data
@@ -914,6 +932,49 @@ mod tests {
         let restored = SaveOverlayStorage::new_memory(overlay.snapshot().into_iter().collect());
         assert_eq!(restored.read("save/rfvp_s001.bin").unwrap(), b"std-slot-1");
         assert_eq!(restored.read("save/rfvp_global.bin").unwrap(), b"global-flags");
+    }
+
+    #[test]
+    fn dot_prefixed_trampoline_hcb_selects_gbk_and_allows_code_jumps() {
+        let (sjis_title, _, _) = encoding_rs::SHIFT_JIS.encode("紅い瞳に映るセカイ");
+        let (sjis_line, _, _) = encoding_rs::SHIFT_JIS.encode("おはようございます。");
+        let base_hcb = build_synthetic_hcb(&sjis_title, &[&sjis_line]);
+
+        // Localized script keeps original SJIS header/title and appends GBK PushString+Jmp
+        // trampolines past sys_desc_end.
+        let mut patched = base_hcb.clone();
+        let trampoline_addr = patched.len() as u32;
+        let (gbk_line, _, _) = encoding_rs::GBK.encode("映入红瞳的世界汉化测试台词。");
+        patched.push(0x00); // nop
+        patched.push(0x0e); // PushString
+        patched.push((gbk_line.len() + 1) as u8);
+        patched.extend_from_slice(&gbk_line);
+        patched.push(0x00);
+        patched.push(0x06); // Jmp
+        patched.extend_from_slice(&4u32.to_le_bytes());
+
+        let parser = Parser::from_bytes(patched.clone(), Nls::GBK).unwrap();
+        assert!(parser.is_code_area(4));
+        assert!(!parser.is_code_area(parser.sys_desc_offset));
+        assert!(parser.is_code_area(trampoline_addr));
+        assert!(parser.is_code_area(trampoline_addr + 1));
+
+        let mut data = HashMap::new();
+        data.insert(0u32, base_hcb.clone());
+        data.insert(1u32, patched.clone());
+        data.insert(2u32, patched.clone());
+        let storage = RemoteStorage::new(
+            vec![
+                ("game.hcb".to_string(), base_hcb.len() as u64),
+                (".game.hcb".to_string(), patched.len() as u64),
+                ("._game.hcb".to_string(), patched.len() as u64),
+            ],
+            Arc::new(MemReader(data)),
+        );
+
+        let auto_sel = select_script(&storage, "auto").unwrap();
+        assert_eq!(auto_sel.path, ".game.hcb");
+        assert_eq!(auto_sel.nls, Nls::GBK);
     }
 
     #[test]

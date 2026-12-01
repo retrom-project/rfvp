@@ -278,6 +278,10 @@ impl RemoteStorage {
         Ok(copied)
     }
 
+    pub fn entry_size(&self, path: &str) -> Option<u64> {
+        self.lookup(path).map(|e| e.size)
+    }
+
     pub fn read_entry_all(&self, entry: &RemoteFileEntry) -> RfvpResult<Vec<u8>> {
         if let Some(cached) = self.small_files.lock().unwrap().get(entry.id) {
             return Ok(cached.to_vec());
@@ -565,14 +569,14 @@ pub struct SelectedScript {
     pub nls: Nls,
 }
 
-/// Structurally validate an FVP script file (`.hcb` or `.bch`).
-pub fn is_valid_hcb_bytes(bytes: &[u8]) -> bool {
+/// Structurally validate an FVP script file (`.hcb` or `.bch`) and return `(sys_off, sys_desc_end)`.
+pub fn parse_hcb_layout(bytes: &[u8]) -> Option<(usize, usize)> {
     if bytes.len() < 16 {
-        return false;
+        return None;
     }
     let sys_off = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
     if sys_off < 4 || sys_off + 13 > bytes.len() {
-        return false;
+        return None;
     }
     let entry_point = u32::from_le_bytes([
         bytes[sys_off],
@@ -581,42 +585,98 @@ pub fn is_valid_hcb_bytes(bytes: &[u8]) -> bool {
         bytes[sys_off + 3],
     ]) as usize;
     if entry_point < 4 || entry_point >= sys_off {
-        return false;
+        return None;
     }
     let title_len = bytes[sys_off + 10] as usize;
     let sc_off = sys_off + 11 + title_len;
     if sc_off + 2 > bytes.len() {
-        return false;
+        return None;
     }
     let syscall_count = u16::from_le_bytes([bytes[sc_off], bytes[sc_off + 1]]) as usize;
     if syscall_count == 0 || syscall_count > 1024 {
-        return false;
+        return None;
     }
-    // Check first syscall entry has an ASCII identifier name.
     let mut cur = sc_off + 2;
-    if cur + 2 > bytes.len() {
-        return false;
+    for i in 0..syscall_count {
+        if cur + 2 > bytes.len() {
+            return None;
+        }
+        let name_len = bytes[cur + 1] as usize;
+        cur += 2;
+        if name_len == 0 || cur + name_len > bytes.len() {
+            return None;
+        }
+        if i == 0 {
+            let raw_name = &bytes[cur..cur + name_len];
+            let trimmed = raw_name.split(|&b| b == 0).next().unwrap_or(&[]);
+            if trimmed.is_empty() || !trimmed.iter().all(|&b| b.is_ascii_graphic()) {
+                return None;
+            }
+        }
+        cur += name_len;
     }
-    let name_len = bytes[cur + 1] as usize;
-    cur += 2;
-    if name_len == 0 || cur + name_len > bytes.len() {
-        return false;
-    }
-    let raw_name = &bytes[cur..cur + name_len];
-    let trimmed = raw_name.split(|&b| b == 0).next().unwrap_or(&[]);
-    !trimmed.is_empty() && trimmed.iter().all(|&b| b.is_ascii_graphic())
+    let sys_desc_end = if cur + 2 <= bytes.len() { cur + 2 } else { cur };
+    Some((sys_off, sys_desc_end))
 }
 
-/// Sample non-ASCII string literals from the HCB title + bytecode PushString instructions.
-fn sample_script_strings(bytes: &[u8]) -> Vec<Vec<u8>> {
+/// Structurally validate an FVP script file (`.hcb` or `.bch`).
+pub fn is_valid_hcb_bytes(bytes: &[u8]) -> bool {
+    parse_hcb_layout(bytes).is_some()
+}
+
+fn scan_push_strings(bytes: &[u8], start: usize, end: usize, limit: usize, lenient: bool) -> Vec<Vec<u8>> {
     let mut out = Vec::new();
-    if bytes.len() < 16 {
-        return out;
+    let mut pc = start;
+    while pc < end && out.len() < limit {
+        let op = bytes[pc];
+        pc += 1;
+        match op {
+            0x00 | 0x04 | 0x05 | 0x08 | 0x09 | 0x13 | 0x14 | 0x19..=0x27 => {}
+            0x0c | 0x10 | 0x12 | 0x16 | 0x18 => pc += 1,
+            0x01 | 0x03 | 0x0b | 0x0f | 0x11 | 0x15 | 0x17 => pc += 2,
+            0x02 | 0x06 | 0x07 | 0x0a | 0x0d => pc += 4,
+            0x0e => {
+                if pc >= end {
+                    break;
+                }
+                let len = bytes[pc] as usize;
+                pc += 1;
+                if pc + len > end {
+                    break;
+                }
+                let raw = bytes[pc..pc + len].split(|&b| b == 0).next().unwrap_or(&[]);
+                pc += len;
+                if raw.len() >= 4 && raw.iter().any(|&b| b >= 0x80) {
+                    out.push(raw.to_vec());
+                }
+            }
+            _ => {
+                if !lenient {
+                    break;
+                }
+            }
+        }
     }
-    let sys_off = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
-    if sys_off < 4 || sys_off + 11 > bytes.len() {
-        return out;
+    out
+}
+
+/// Sample non-ASCII string literals from appended trampoline bytecode (if present),
+/// otherwise from the HCB title + main bytecode PushString instructions.
+fn sample_script_strings(bytes: &[u8]) -> Vec<Vec<u8>> {
+    let Some((sys_off, sys_desc_end)) = parse_hcb_layout(bytes) else {
+        return Vec::new();
+    };
+    // Localization patches that append PushString+Jmp trampolines past the syscall table often
+    // leave the original header/title in Shift-JIS while all displayed dialogue lives in the
+    // appended trampoline region. Prefer those appended strings when present.
+    if bytes.len() > sys_desc_end + 8 {
+        let appended = scan_push_strings(bytes, sys_desc_end, bytes.len(), 256, true);
+        if !appended.is_empty() {
+            return appended;
+        }
     }
+
+    let mut out = Vec::new();
     let title_len = bytes[sys_off + 10] as usize;
     if sys_off + 11 + title_len <= bytes.len() {
         let title = bytes[sys_off + 11..sys_off + 11 + title_len]
@@ -627,35 +687,7 @@ fn sample_script_strings(bytes: &[u8]) -> Vec<Vec<u8>> {
             out.push(title.to_vec());
         }
     }
-
-    // Walk FVP bytecode starting at offset 4 to sample non-ASCII PushString (0x0E) literals.
-    let mut pc = 4usize;
-    while pc < sys_off && out.len() < 256 {
-        let op = bytes[pc];
-        pc += 1;
-        match op {
-            0x00 | 0x04 | 0x05 | 0x08 | 0x09 | 0x13 | 0x14 | 0x19..=0x27 => {}
-            0x0c | 0x10 | 0x12 | 0x16 | 0x18 => pc += 1,
-            0x01 | 0x03 | 0x0b | 0x0f | 0x11 | 0x15 | 0x17 => pc += 2,
-            0x02 | 0x06 | 0x07 | 0x0a | 0x0d => pc += 4,
-            0x0e => {
-                if pc >= sys_off {
-                    break;
-                }
-                let len = bytes[pc] as usize;
-                pc += 1;
-                if pc + len > sys_off {
-                    break;
-                }
-                let raw = bytes[pc..pc + len].split(|&b| b == 0).next().unwrap_or(&[]);
-                pc += len;
-                if raw.len() >= 4 && raw.iter().any(|&b| b >= 0x80) {
-                    out.push(raw.to_vec());
-                }
-            }
-            _ => break,
-        }
-    }
+    out.extend(scan_push_strings(bytes, 4, sys_off, 256 - out.len(), false));
     out
 }
 
@@ -763,6 +795,9 @@ pub fn select_script(storage: &RemoteStorage, text_encoding: &str) -> Result<Sel
     let mut candidates: Vec<(bool, String, Vec<u8>)> = Vec::new();
     for entry in storage.root_files() {
         let lower = entry.path.to_ascii_lowercase();
+        if lower.starts_with("._") {
+            continue;
+        }
         let is_bch = lower.ends_with(".bch");
         let is_hcb = lower.ends_with(".hcb");
         if !is_bch && !is_hcb {
@@ -771,10 +806,13 @@ pub fn select_script(storage: &RemoteStorage, text_encoding: &str) -> Result<Sel
         let Ok(bytes) = storage.read_entry_all(entry) else {
             continue;
         };
-        if !is_valid_hcb_bytes(&bytes) {
+        let Some((_, sys_desc_end)) = parse_hcb_layout(&bytes) else {
             continue;
-        }
-        candidates.push((is_bch, entry.path.clone(), bytes));
+        };
+        let is_dot_patched = lower.starts_with('.') && is_hcb;
+        let has_trampoline = bytes.len() > sys_desc_end + 8;
+        let is_patched = is_bch || is_dot_patched || has_trampoline;
+        candidates.push((is_patched, entry.path.clone(), bytes));
     }
 
     if candidates.is_empty() {
