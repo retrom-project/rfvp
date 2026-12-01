@@ -135,7 +135,7 @@ impl SoftRenderer {
         let graphs = motion.graphs();
         let snow_motions = motion.snow_motions();
 
-        let mut visit = vec![0u8; 4096];
+        let mut visit = [0u8; 4096];
         self.render_tree(
             prim_manager,
             &motion.color_manager,
@@ -155,14 +155,30 @@ impl SoftRenderer {
         if let Some(image) = self.mask_frame.image.take() {
             let (w, h) = self.virtual_size;
             self.additive = false;
-            for y in 0..h {
-                for x in 0..w {
-                    let color = if image.dimensions() == (w, h) {
-                        rgba_to_vec4(image.get_pixel(x, y).0)
-                    } else {
-                        sample_linear(&image, vec2((x as f32 + 0.5)/w as f32, (y as f32 + 0.5)/h as f32))
-                    };
-                    self.blend_pixel(x, y, color);
+            if self.framebuffer.format() == PixelFormat::Rgba8
+                && image.dimensions() == (w, h)
+                && image.as_rgba8().is_some()
+            {
+                let rgba = image.as_rgba8().unwrap();
+                let src_raw = rgba.as_raw();
+                let src_stride = (w as usize) * 4;
+                let dst_stride = self.framebuffer.stride();
+                let dst_pixels = self.framebuffer.pixels_mut();
+                for y in 0..h as usize {
+                    let srow = &src_raw[y * src_stride..y * src_stride + src_stride];
+                    let drow = &mut dst_pixels[y * dst_stride..y * dst_stride + src_stride];
+                    blit_rgba8_opaque_or_alpha_row(drow, srow);
+                }
+            } else {
+                for y in 0..h {
+                    for x in 0..w {
+                        let color = if image.dimensions() == (w, h) {
+                            rgba_to_vec4(image.get_pixel(x, y).0)
+                        } else {
+                            sample_linear(&image, vec2((x as f32 + 0.5)/w as f32, (y as f32 + 0.5)/h as f32))
+                        };
+                        self.blend_pixel(x, y, color);
+                    }
                 }
             }
             self.mask_frame.image = Some(image);
@@ -200,7 +216,7 @@ impl SoftRenderer {
 
         let root = prim_manager.get_custom_root_prim_id() as i16;
         if root != 0 {
-            let mut visit = vec![0u8; 4096];
+            let mut visit = [0u8; 4096];
             self.render_tree(
                 prim_manager,
                 &motion.color_manager,
@@ -951,11 +967,19 @@ impl SoftRenderer {
             TextureRef::White => {
                 if !additive && ca == 255 {
                     let px = [cr as u8, cg as u8, cb as u8, 255];
+                    let quad = [
+                        px[0], px[1], px[2], px[3], px[0], px[1], px[2], px[3], px[0], px[1],
+                        px[2], px[3], px[0], px[1], px[2], px[3],
+                    ];
                     for y in min_y..max_y {
-                        let row = (y as usize) * stride;
-                        for x in min_x..max_x {
-                            let off = row + (x as usize) * 4;
-                            dst_pixels[off..off + 4].copy_from_slice(&px);
+                        let drow = &mut dst_pixels[(y as usize) * stride + (min_x as usize) * 4
+                            ..(y as usize) * stride + (max_x as usize) * 4];
+                        let mut chunks = drow.chunks_exact_mut(16);
+                        for c in &mut chunks {
+                            c.copy_from_slice(&quad);
+                        }
+                        for c in chunks.into_remainder().chunks_exact_mut(4) {
+                            c.copy_from_slice(&px);
                         }
                     }
                 } else {
@@ -963,19 +987,24 @@ impl SoftRenderer {
                     let sr_a = cr * ca;
                     let sg_a = cg * ca;
                     let sb_a = cb * ca;
+                    let add_r = div255(sr_a);
+                    let add_g = div255(sg_a);
+                    let add_b = div255(sb_a);
                     for y in min_y..max_y {
-                        let row = (y as usize) * stride;
-                        for x in min_x..max_x {
-                            let off = row + (x as usize) * 4;
-                            if additive {
-                                dst_pixels[off] = (dst_pixels[off] as u32 + ((sr_a + 127) / 255)).min(255) as u8;
-                                dst_pixels[off + 1] = (dst_pixels[off + 1] as u32 + ((sg_a + 127) / 255)).min(255) as u8;
-                                dst_pixels[off + 2] = (dst_pixels[off + 2] as u32 + ((sb_a + 127) / 255)).min(255) as u8;
-                            } else {
-                                dst_pixels[off] = ((sr_a + dst_pixels[off] as u32 * inv + 127) / 255) as u8;
-                                dst_pixels[off + 1] = ((sg_a + dst_pixels[off + 1] as u32 * inv + 127) / 255) as u8;
-                                dst_pixels[off + 2] = ((sb_a + dst_pixels[off + 2] as u32 * inv + 127) / 255) as u8;
-                                dst_pixels[off + 3] = 255;
+                        let drow = &mut dst_pixels[(y as usize) * stride + (min_x as usize) * 4
+                            ..(y as usize) * stride + (max_x as usize) * 4];
+                        if additive {
+                            for d in drow.chunks_exact_mut(4) {
+                                d[0] = (d[0] as u32 + add_r).min(255) as u8;
+                                d[1] = (d[1] as u32 + add_g).min(255) as u8;
+                                d[2] = (d[2] as u32 + add_b).min(255) as u8;
+                            }
+                        } else {
+                            for d in drow.chunks_exact_mut(4) {
+                                d[0] = div255(sr_a + d[0] as u32 * inv) as u8;
+                                d[1] = div255(sg_a + d[1] as u32 * inv) as u8;
+                                d[2] = div255(sb_a + d[2] as u32 * inv) as u8;
+                                d[3] = 255;
                             }
                         }
                     }
@@ -1035,65 +1064,33 @@ impl SoftRenderer {
                 if sx_base >= 0 && sx_base + count as i32 <= tw_i {
                     let src_slice = &srow[(sx_base as usize) * 4..(sx_base as usize + count) * 4];
                     if !additive && ca == 255 {
-                        for (d, s) in drow.chunks_exact_mut(4).zip(src_slice.chunks_exact(4)) {
-                            let a = s[3] as u32;
-                            if a == 0 {
-                                continue;
-                            }
-                            if a == 255 {
-                                d.copy_from_slice(s);
-                            } else {
-                                let inv = 255 - a;
-                                d[0] = ((s[0] as u32 * a + d[0] as u32 * inv + 127) / 255) as u8;
-                                d[1] = ((s[1] as u32 * a + d[1] as u32 * inv + 127) / 255) as u8;
-                                d[2] = ((s[2] as u32 * a + d[2] as u32 * inv + 127) / 255) as u8;
-                                d[3] = 255;
-                            }
-                        }
+                        blit_rgba8_opaque_or_alpha_row(drow, src_slice);
                     } else if !additive {
-                        for (d, s) in drow.chunks_exact_mut(4).zip(src_slice.chunks_exact(4)) {
-                            let a = (s[3] as u32 * ca + 127) / 255;
-                            if a == 0 {
-                                continue;
-                            }
-                            let inv = 255 - a;
-                            d[0] = ((s[0] as u32 * a + d[0] as u32 * inv + 127) / 255) as u8;
-                            d[1] = ((s[1] as u32 * a + d[1] as u32 * inv + 127) / 255) as u8;
-                            d[2] = ((s[2] as u32 * a + d[2] as u32 * inv + 127) / 255) as u8;
-                            d[3] = 255;
-                        }
+                        blit_rgba8_alpha_scale_row(drow, src_slice, ca);
                     } else {
-                        for (d, s) in drow.chunks_exact_mut(4).zip(src_slice.chunks_exact(4)) {
-                            let a = if ca == 255 { s[3] as u32 } else { (s[3] as u32 * ca + 127) / 255 };
-                            if a == 0 {
-                                continue;
-                            }
-                            d[0] = (d[0] as u32 + ((s[0] as u32 * a + 127) / 255)).min(255) as u8;
-                            d[1] = (d[1] as u32 + ((s[1] as u32 * a + 127) / 255)).min(255) as u8;
-                            d[2] = (d[2] as u32 + ((s[2] as u32 * a + 127) / 255)).min(255) as u8;
-                        }
+                        blit_rgba8_additive_row(drow, src_slice, ca);
                     }
                     continue;
                 }
 
                 for col in 0..count {
                     let sx = (sx_base + col as i32).clamp(0, tw_i - 1) as usize * 4;
-                    let a = (srow[sx + 3] as u32 * ca + 127) / 255;
+                    let a = div255(srow[sx + 3] as u32 * ca);
                     if a == 0 {
                         continue;
                     }
                     let off = col * 4;
                     if additive {
-                        drow[off] = (drow[off] as u32 + ((srow[sx] as u32 * a + 127) / 255)).min(255) as u8;
-                        drow[off + 1] = (drow[off + 1] as u32 + ((srow[sx + 1] as u32 * a + 127) / 255)).min(255) as u8;
-                        drow[off + 2] = (drow[off + 2] as u32 + ((srow[sx + 2] as u32 * a + 127) / 255)).min(255) as u8;
+                        drow[off] = (drow[off] as u32 + div255(srow[sx] as u32 * a)).min(255) as u8;
+                        drow[off + 1] = (drow[off + 1] as u32 + div255(srow[sx + 1] as u32 * a)).min(255) as u8;
+                        drow[off + 2] = (drow[off + 2] as u32 + div255(srow[sx + 2] as u32 * a)).min(255) as u8;
                     } else if a == 255 {
                         drow[off..off + 4].copy_from_slice(&srow[sx..sx + 4]);
                     } else {
                         let inv = 255 - a;
-                        drow[off] = ((srow[sx] as u32 * a + drow[off] as u32 * inv + 127) / 255) as u8;
-                        drow[off + 1] = ((srow[sx + 1] as u32 * a + drow[off + 1] as u32 * inv + 127) / 255) as u8;
-                        drow[off + 2] = ((srow[sx + 2] as u32 * a + drow[off + 2] as u32 * inv + 127) / 255) as u8;
+                        drow[off] = div255(srow[sx] as u32 * a + drow[off] as u32 * inv) as u8;
+                        drow[off + 1] = div255(srow[sx + 1] as u32 * a + drow[off + 1] as u32 * inv) as u8;
+                        drow[off + 2] = div255(srow[sx + 2] as u32 * a + drow[off + 2] as u32 * inv) as u8;
                         drow[off + 3] = 255;
                     }
                 }
@@ -1118,17 +1115,17 @@ impl SoftRenderer {
             for d in drow.chunks_exact_mut(4) {
                 let sx = ((u_fp >> 16) as i32).clamp(0, tw_max) as usize * 4;
                 u_fp += du_fp;
-                let a = (srow[sx + 3] as u32 * ca + 127) / 255;
+                let a = div255(srow[sx + 3] as u32 * ca);
                 if a == 0 {
                     continue;
                 }
-                let sr = if white_tint { srow[sx] as u32 } else { (srow[sx] as u32 * cr + 127) / 255 };
-                let sg = if white_tint { srow[sx + 1] as u32 } else { (srow[sx + 1] as u32 * cg + 127) / 255 };
-                let sb = if white_tint { srow[sx + 2] as u32 } else { (srow[sx + 2] as u32 * cb + 127) / 255 };
+                let sr = if white_tint { srow[sx] as u32 } else { div255(srow[sx] as u32 * cr) };
+                let sg = if white_tint { srow[sx + 1] as u32 } else { div255(srow[sx + 1] as u32 * cg) };
+                let sb = if white_tint { srow[sx + 2] as u32 } else { div255(srow[sx + 2] as u32 * cb) };
                 if additive {
-                    d[0] = (d[0] as u32 + ((sr * a + 127) / 255)).min(255) as u8;
-                    d[1] = (d[1] as u32 + ((sg * a + 127) / 255)).min(255) as u8;
-                    d[2] = (d[2] as u32 + ((sb * a + 127) / 255)).min(255) as u8;
+                    d[0] = (d[0] as u32 + div255(sr * a)).min(255) as u8;
+                    d[1] = (d[1] as u32 + div255(sg * a)).min(255) as u8;
+                    d[2] = (d[2] as u32 + div255(sb * a)).min(255) as u8;
                 } else if a == 255 {
                     d[0] = sr as u8;
                     d[1] = sg as u8;
@@ -1136,9 +1133,9 @@ impl SoftRenderer {
                     d[3] = 255;
                 } else {
                     let inv = 255 - a;
-                    d[0] = ((sr * a + d[0] as u32 * inv + 127) / 255) as u8;
-                    d[1] = ((sg * a + d[1] as u32 * inv + 127) / 255) as u8;
-                    d[2] = ((sb * a + d[2] as u32 * inv + 127) / 255) as u8;
+                    d[0] = div255(sr * a + d[0] as u32 * inv) as u8;
+                    d[1] = div255(sg * a + d[1] as u32 * inv) as u8;
+                    d[2] = div255(sb * a + d[2] as u32 * inv) as u8;
                     d[3] = 255;
                 }
             }
@@ -1320,4 +1317,140 @@ fn rgba_to_vec4(px: [u8; 4]) -> Vec4 {
         px[2] as f32 / 255.0,
         px[3] as f32 / 255.0,
     )
+}
+
+#[inline(always)]
+fn div255(x: u32) -> u32 {
+    let t = x + 128;
+    (t + (t >> 8)) >> 8
+}
+
+#[inline(always)]
+fn blend_one_opaque_or_alpha(d: &mut [u8], s: &[u8]) {
+    let a = s[3] as u32;
+    if a == 0 {
+        return;
+    }
+    if a == 255 {
+        d.copy_from_slice(s);
+    } else {
+        let inv = 255 - a;
+        d[0] = div255(s[0] as u32 * a + d[0] as u32 * inv) as u8;
+        d[1] = div255(s[1] as u32 * a + d[1] as u32 * inv) as u8;
+        d[2] = div255(s[2] as u32 * a + d[2] as u32 * inv) as u8;
+        d[3] = 255;
+    }
+}
+
+fn blit_rgba8_opaque_or_alpha_row(drow: &mut [u8], srow: &[u8]) {
+    let mut d16 = drow.chunks_exact_mut(16);
+    let mut s16 = srow.chunks_exact(16);
+    for (dc, sc) in (&mut d16).zip(&mut s16) {
+        let a_and = sc[3] & sc[7] & sc[11] & sc[15];
+        if a_and == 255 {
+            dc.copy_from_slice(sc);
+            continue;
+        }
+        let a_or = sc[3] | sc[7] | sc[11] | sc[15];
+        if a_or == 0 {
+            continue;
+        }
+        blend_one_opaque_or_alpha(&mut dc[0..4], &sc[0..4]);
+        blend_one_opaque_or_alpha(&mut dc[4..8], &sc[4..8]);
+        blend_one_opaque_or_alpha(&mut dc[8..12], &sc[8..12]);
+        blend_one_opaque_or_alpha(&mut dc[12..16], &sc[12..16]);
+    }
+    for (d, s) in d16
+        .into_remainder()
+        .chunks_exact_mut(4)
+        .zip(s16.remainder().chunks_exact(4))
+    {
+        blend_one_opaque_or_alpha(d, s);
+    }
+}
+
+#[inline(always)]
+fn blend_one_alpha_scale(d: &mut [u8], s: &[u8], ca: u32) {
+    let sa = s[3] as u32;
+    if sa == 0 {
+        return;
+    }
+    let a = div255(sa * ca);
+    if a == 0 {
+        return;
+    }
+    let inv = 255 - a;
+    d[0] = div255(s[0] as u32 * a + d[0] as u32 * inv) as u8;
+    d[1] = div255(s[1] as u32 * a + d[1] as u32 * inv) as u8;
+    d[2] = div255(s[2] as u32 * a + d[2] as u32 * inv) as u8;
+    d[3] = 255;
+}
+
+fn blit_rgba8_alpha_scale_row(drow: &mut [u8], srow: &[u8], ca: u32) {
+    let mut d16 = drow.chunks_exact_mut(16);
+    let mut s16 = srow.chunks_exact(16);
+    for (dc, sc) in (&mut d16).zip(&mut s16) {
+        if (sc[3] | sc[7] | sc[11] | sc[15]) == 0 {
+            continue;
+        }
+        blend_one_alpha_scale(&mut dc[0..4], &sc[0..4], ca);
+        blend_one_alpha_scale(&mut dc[4..8], &sc[4..8], ca);
+        blend_one_alpha_scale(&mut dc[8..12], &sc[8..12], ca);
+        blend_one_alpha_scale(&mut dc[12..16], &sc[12..16], ca);
+    }
+    for (d, s) in d16
+        .into_remainder()
+        .chunks_exact_mut(4)
+        .zip(s16.remainder().chunks_exact(4))
+    {
+        blend_one_alpha_scale(d, s, ca);
+    }
+}
+
+#[inline(always)]
+fn blend_one_additive(d: &mut [u8], s: &[u8], ca: u32) {
+    let sa = s[3] as u32;
+    if sa == 0 {
+        return;
+    }
+    let a = if ca == 255 { sa } else { div255(sa * ca) };
+    if a == 0 {
+        return;
+    }
+    d[0] = (d[0] as u32 + div255(s[0] as u32 * a)).min(255) as u8;
+    d[1] = (d[1] as u32 + div255(s[1] as u32 * a)).min(255) as u8;
+    d[2] = (d[2] as u32 + div255(s[2] as u32 * a)).min(255) as u8;
+}
+
+fn blit_rgba8_additive_row(drow: &mut [u8], srow: &[u8], ca: u32) {
+    let mut d16 = drow.chunks_exact_mut(16);
+    let mut s16 = srow.chunks_exact(16);
+    for (dc, sc) in (&mut d16).zip(&mut s16) {
+        if (sc[3] | sc[7] | sc[11] | sc[15]) == 0 {
+            continue;
+        }
+        blend_one_additive(&mut dc[0..4], &sc[0..4], ca);
+        blend_one_additive(&mut dc[4..8], &sc[4..8], ca);
+        blend_one_additive(&mut dc[8..12], &sc[8..12], ca);
+        blend_one_additive(&mut dc[12..16], &sc[12..16], ca);
+    }
+    for (d, s) in d16
+        .into_remainder()
+        .chunks_exact_mut(4)
+        .zip(s16.remainder().chunks_exact(4))
+    {
+        blend_one_additive(d, s, ca);
+    }
+}
+
+#[cfg(test)]
+mod fast_blit_tests {
+    use super::*;
+
+    #[test]
+    fn div255_matches_rounded_division_across_full_u8_product_range() {
+        for x in 0u32..=65025u32 {
+            assert_eq!(div255(x), (x + 127) / 255, "mismatch at x={x}");
+        }
+    }
 }

@@ -101,8 +101,21 @@ impl SoftFramebuffer {
             PixelFormat::Rgba8 => [r, g, b, a],
             PixelFormat::Bgra8 => [b, g, r, a],
         };
-
-        for chunk in self.pixels.chunks_exact_mut(self.format.bytes_per_pixel()) {
+        if pixel == [0, 0, 0, 0] {
+            self.pixels.fill(0);
+            return;
+        }
+        let quad = [
+            pixel[0], pixel[1], pixel[2], pixel[3],
+            pixel[0], pixel[1], pixel[2], pixel[3],
+            pixel[0], pixel[1], pixel[2], pixel[3],
+            pixel[0], pixel[1], pixel[2], pixel[3],
+        ];
+        let mut chunks = self.pixels.chunks_exact_mut(16);
+        for chunk in &mut chunks {
+            chunk.copy_from_slice(&quad);
+        }
+        for chunk in chunks.into_remainder().chunks_exact_mut(4) {
             chunk.copy_from_slice(&pixel);
         }
     }

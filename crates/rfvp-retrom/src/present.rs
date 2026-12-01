@@ -489,8 +489,10 @@ pub struct WebPresenter {
     soft: SoftRenderer,
     #[cfg(target_arch = "wasm32")]
     gpu: Option<gpu::GpuPresenter>,
-    /// Retained RGBA8 buffer for Canvas2D presentation, modal overlays, and screenshots.
+    /// Retained RGBA8 buffer for modal overlays and GPU screenshots (lazily allocated).
     present_buf: Vec<u8>,
+    /// True when `present_buf` holds the current presented CPU frame (overlay or GPU screenshot).
+    has_overlay: bool,
     frame_seq: u32,
 }
 
@@ -511,13 +513,13 @@ impl WebPresenter {
         } else {
             None
         };
-        let present_buf = vec![0u8; (w as usize) * (h as usize) * 4];
         Self {
             size: (w, h),
             soft,
             #[cfg(target_arch = "wasm32")]
             gpu,
-            present_buf,
+            present_buf: Vec::new(),
+            has_overlay: false,
             frame_seq: 0,
         }
     }
@@ -546,7 +548,11 @@ impl WebPresenter {
     }
 
     pub fn present_pixels(&self) -> &[u8] {
-        &self.present_buf
+        if self.has_overlay || self.uses_gpu() {
+            &self.present_buf
+        } else {
+            self.soft.pixels_rgba8()
+        }
     }
 
     pub fn is_gpu_context_lost(&self) -> bool {
@@ -589,7 +595,7 @@ impl WebPresenter {
         self.soft.capture_thumbnail_rgba(thumb_w, thumb_h)
     }
 
-    /// Ensure `present_buf` contains an up-to-date RGBA8 frame for screenshot export.
+    /// Ensure `present_pixels()` returns an up-to-date RGBA8 frame for screenshot export.
     pub fn prepare_screenshot(
         &mut self,
         gd: &GameData,
@@ -599,6 +605,7 @@ impl WebPresenter {
         if self.uses_gpu() {
             let _ = self.soft.render_motion(gd.motion_manager());
             self.copy_soft_with_overlays(gd, exit_modal, legacy_modal);
+            self.has_overlay = true;
         }
     }
 
@@ -628,10 +635,15 @@ impl WebPresenter {
         exit_modal: &ExitConfirmModal,
         legacy_modal: &LegacySaveLoadModal,
     ) {
+        let need_overlay = exit_modal.is_active() || legacy_modal.is_active();
         #[cfg(target_arch = "wasm32")]
         if let Some(gpu) = self.gpu.as_mut() {
-            let need_overlay = exit_modal.is_active() || legacy_modal.is_active();
+            self.has_overlay = need_overlay;
             if need_overlay {
+                let target_len = (self.size.0 as usize) * (self.size.1 as usize) * 4;
+                if self.present_buf.len() != target_len {
+                    self.present_buf.resize(target_len, 0);
+                }
                 self.present_buf.fill(0);
                 let (w, h) = self.size;
                 if legacy_modal.is_active() {
@@ -649,7 +661,10 @@ impl WebPresenter {
         }
 
         let _ = self.soft.render_motion(gd.motion_manager());
-        self.copy_soft_with_overlays(gd, exit_modal, legacy_modal);
+        self.has_overlay = need_overlay;
+        if need_overlay {
+            self.copy_soft_with_overlays(gd, exit_modal, legacy_modal);
+        }
         self.frame_seq = self.frame_seq.wrapping_add(1);
     }
 }
