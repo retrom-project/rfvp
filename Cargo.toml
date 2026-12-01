@@ -21,3 +21,9 @@ exclude = ["platform/psp/patches"]
 # psp with its per-allocation kernel allocator made optional; see platform/psp/patches/README.md.
 [patch.crates-io]
 psp = { path = "platform/psp/patches/psp" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+
