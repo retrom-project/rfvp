@@ -978,6 +978,25 @@ mod tests {
     }
 
     #[test]
+    fn range_window_cache_handles_miss_and_hit_without_reentrant_lock() {
+        let big: Vec<u8> = (0..(300 * 1024)).map(|i| (i % 251) as u8).collect();
+        let mut data = HashMap::new();
+        data.insert(0u32, big.clone());
+        let storage = RemoteStorage::new(
+            vec![("graph.bin".to_string(), big.len() as u64)],
+            Arc::new(MemReader(data)),
+        );
+        let mut file = storage.open("graph.bin").unwrap();
+        let mut slice = vec![0u8; 64];
+        assert_eq!(file.read_at(128, &mut slice).unwrap(), 64);
+        assert_eq!(&slice, &big[128..192]);
+        // Second read crosses the 256 KiB window boundary (hit + miss).
+        let mut cross = vec![0u8; 1024];
+        assert_eq!(file.read_at(256 * 1024 - 512, &mut cross).unwrap(), 1024);
+        assert_eq!(&cross, &big[256 * 1024 - 512..256 * 1024 + 512]);
+    }
+
+    #[test]
     fn software_renderer_probe_rejects_swiftshader() {
         assert!(present::is_software_renderer_name(
             "ANGLE (Google, Vulkan 1.3.0 (SwiftShader Device (Subzero) (0x0000C0DE)))"

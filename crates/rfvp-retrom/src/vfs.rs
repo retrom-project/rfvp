@@ -230,7 +230,8 @@ impl RemoteStorage {
         let want = out.len().min((entry.size - offset) as usize);
 
         // Check small-file cache first.
-        if let Some(cached) = self.small_files.lock().unwrap().get(entry.id) {
+        let cached = self.small_files.lock().unwrap().get(entry.id);
+        if let Some(cached) = cached {
             let start = offset as usize;
             let end = (start + want).min(cached.len());
             let n = end.saturating_sub(start);
@@ -253,7 +254,8 @@ impl RemoteStorage {
             let win_idx = cur / RANGE_WINDOW_BYTES;
             let win_off = win_idx * RANGE_WINDOW_BYTES;
             let win_len = (entry.size - win_off).min(RANGE_WINDOW_BYTES) as usize;
-            let data = if let Some(hit) = self.windows.lock().unwrap().get((entry.id, win_idx)) {
+            let hit = self.windows.lock().unwrap().get((entry.id, win_idx));
+            let data = if let Some(hit) = hit {
                 hit
             } else {
                 let mut buf = vec![0u8; win_len];
@@ -320,7 +322,8 @@ impl RfvpFile for RemoteRangeFile {
             return Ok(0);
         }
         let want = buf.len().min((self.entry.size - offset) as usize);
-        if let Some(cached) = self.small_files.lock().unwrap().get(self.entry.id) {
+        let cached = self.small_files.lock().unwrap().get(self.entry.id);
+        if let Some(cached) = cached {
             let start = offset as usize;
             let end = (start + want).min(cached.len());
             let n = end.saturating_sub(start);
@@ -339,8 +342,8 @@ impl RfvpFile for RemoteRangeFile {
             let win_idx = cur / RANGE_WINDOW_BYTES;
             let win_off = win_idx * RANGE_WINDOW_BYTES;
             let win_len = (self.entry.size - win_off).min(RANGE_WINDOW_BYTES) as usize;
-            let data = if let Some(hit) = self.windows.lock().unwrap().get((self.entry.id, win_idx))
-            {
+            let hit = self.windows.lock().unwrap().get((self.entry.id, win_idx));
+            let data = if let Some(hit) = hit {
                 hit
             } else {
                 let mut tmp = vec![0u8; win_len];
