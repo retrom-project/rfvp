@@ -36,7 +36,7 @@ impl AnzuScene {
     /// The original executable runs all script contexts first, then updates text while
     /// `control_is_pulse` is still visible, then consumes the pulse and passes a negative
     /// elapsed value to the motion containers.
-    pub(crate) fn update_after_vm(&mut self, game_data: &mut GameData, frame_ms: u64) {
+    pub fn update_after_vm(&mut self, game_data: &mut GameData, frame_ms: u64) {
         let frame_duration = frame_ms.min(i64::MAX as u64) as i64;
 
         crate::trace::vm(format_args!(

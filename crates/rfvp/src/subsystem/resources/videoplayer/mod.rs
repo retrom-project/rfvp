@@ -65,6 +65,9 @@ pub struct MovieFrame {
 
 /// A movie being decoded.
 pub trait MovieSource: Send + Sync {
+    /// Advance virtual playback time (used by host-driven/pause-aware decoders).
+    fn advance_ms(&mut self, _dt_ms: u32) {}
+
     /// The frame to show now, if a new one is due.
     fn next_frame(&mut self) -> Result<Option<MovieFrame>>;
 
@@ -171,6 +174,11 @@ impl VideoPlayerManager {
     /// Show the frame that is due, and stop at the end. Runs every frame, also while the VM is
     /// halted for a modal movie.
     pub fn tick(&mut self, motion: &mut MotionManager) -> Result<()> {
+        self.tick_with_dt(motion, None)
+    }
+
+    /// Pause-aware frame tick using host-supplied virtual elapsed milliseconds.
+    pub fn tick_with_dt(&mut self, motion: &mut MotionManager, dt_ms: Option<u32>) -> Result<()> {
         if !self.playing {
             return Ok(());
         }
@@ -179,6 +187,9 @@ impl VideoPlayerManager {
             self.modal = false;
             return Ok(());
         };
+        if let Some(dt) = dt_ms {
+            source.advance_ms(dt);
+        }
 
         if let Some(frame) = source.next_frame()? {
             motion.load_texture_from_buff(MOVIE_GRAPH_ID, frame.rgba, frame.width, frame.height)?;

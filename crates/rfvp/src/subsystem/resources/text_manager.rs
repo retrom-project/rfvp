@@ -680,7 +680,7 @@ fn extract_font_face_name(bytes: &[u8]) -> Option<String> {
     best_name
 }
 
-#[cfg(not(feature = "no_std"))]
+#[cfg(all(not(feature = "no_std"), not(feature = "external-font")))]
 pub struct FontEnumerator {
     // Default fallback font used when a requested font is missing.
     default_font: Font,
@@ -705,14 +705,14 @@ pub struct FontEnumerator {
     forced_font_id: Option<i32>,
 }
 
-#[cfg(not(feature = "no_std"))]
+#[cfg(all(not(feature = "no_std"), not(feature = "external-font")))]
 impl Default for FontEnumerator {
     fn default() -> Self {
         Self::new()
     }
 }
 
-#[cfg(not(feature = "no_std"))]
+#[cfg(all(not(feature = "no_std"), not(feature = "external-font")))]
 impl FontEnumerator {
     pub fn new() -> Self {
         // System fontfaces (special negative ids).
@@ -1078,6 +1078,227 @@ impl FontEnumerator {
                     Some(self.fonts[idx].name.clone())
                 }
             }
+            _ => None,
+        }
+    }
+
+    pub fn get_font_count(&self) -> i32 {
+        self.fonts.len() as i32
+    }
+
+    pub fn is_valid_fontface_id(&self, id: i32) -> bool {
+        match id {
+            FONTFACE_CURRENT | FONTFACE_MS_GOTHIC | FONTFACE_MS_MINCHO | FONTFACE_MS_PGOTHIC
+            | FONTFACE_MS_PMINCHO => true,
+            _ if id >= 0 => (id as usize) < self.fonts.len(),
+            _ => false,
+        }
+    }
+
+    pub fn get_system_fontface_id(&self) -> i32 {
+        self.system_fontface_id
+    }
+
+    pub fn set_system_fontface_id(&mut self, id: i32) {
+        self.system_fontface_id = id;
+    }
+}
+
+#[cfg(all(not(feature = "no_std"), feature = "external-font"))]
+pub struct FontEnumerator {
+    default_font: Option<Font>,
+    fonts: Vec<LoadedFont>,
+    system_fontface_id: i32,
+    current_font_name: String,
+    forced_font_id: Option<i32>,
+}
+
+#[cfg(all(not(feature = "no_std"), feature = "external-font"))]
+impl Default for FontEnumerator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(all(not(feature = "no_std"), feature = "external-font"))]
+impl FontEnumerator {
+    pub fn new() -> Self {
+        Self {
+            default_font: None,
+            fonts: Vec::new(),
+            system_fontface_id: FONTFACE_MS_GOTHIC,
+            current_font_name: "MS Gothic".to_string(),
+            forced_font_id: None,
+        }
+    }
+
+    pub fn set_default_font(&mut self, font: Font) {
+        self.default_font = Some(font);
+    }
+
+    pub fn add_font_bytes(&mut self, fallback_name: &str, bytes: Vec<u8>) -> Option<i32> {
+        let name = extract_font_face_name(&bytes).unwrap_or_else(|| fallback_name.to_string());
+        let font = match Font::from_vec(bytes) {
+            Ok(f) => f,
+            Err(e) => {
+                log::warn!("Failed to load font '{}': {}", fallback_name, e);
+                return None;
+            }
+        };
+        let file_name = fallback_name.to_string();
+        self.fonts.push(LoadedFont { name, file_name, font });
+        Some((self.fonts.len() - 1) as i32)
+    }
+
+    pub fn load_fonts_from_storage(&mut self, storage: &dyn crate::host_api::RfvpStorage) {
+        self.forced_font_id = None;
+        for dir in ["font", "Font", "FONT"] {
+            let Ok(names) = storage.list(dir) else {
+                continue;
+            };
+            for name in names {
+                let lower = name.to_ascii_lowercase();
+                if !(lower.ends_with(".ttf") || lower.ends_with(".otf") || lower.ends_with(".ttc")) {
+                    continue;
+                }
+                let path = format!("{dir}/{name}");
+                if let Ok(bytes) = storage.read(&path) {
+                    let stem = Path::new(&name)
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or(&name);
+                    let _ = self.add_font_bytes(stem, bytes);
+                }
+            }
+            if !self.fonts.is_empty() {
+                break;
+            }
+        }
+        self.system_fontface_id = FONTFACE_MS_GOTHIC;
+        if self.current_font_name.is_empty() {
+            self.current_font_name = "MS Gothic".to_string();
+        }
+    }
+
+    pub fn set_system_font_fallback_enabled(&mut self, _enabled: bool) {}
+
+    pub fn load_system_fallback_fonts(&mut self) {}
+
+    pub fn add_font_file(&mut self, path: &Path) -> Option<i32> {
+        match load_font_file(path) {
+            Ok(Some(loaded)) => {
+                self.fonts.push(loaded);
+                Some((self.fonts.len() - 1) as i32)
+            }
+            _ => None,
+        }
+    }
+
+    pub fn set_forced_font(&mut self, id: Option<i32>) {
+        self.forced_font_id = match id {
+            Some(idx) if idx >= 0 && (idx as usize) < self.fonts.len() => Some(idx),
+            _ => None,
+        };
+    }
+
+    pub fn forced_font_id(&self) -> Option<i32> {
+        self.forced_font_id
+    }
+
+    pub fn init_fontface(&mut self) -> Result<()> {
+        self.system_fontface_id = FONTFACE_MS_GOTHIC;
+        if self.current_font_name.is_empty() {
+            self.current_font_name = "MS Gothic".to_string();
+        }
+        Ok(())
+    }
+
+    pub fn set_current_font_name(&mut self, name: &str) {
+        self.current_font_name = name.into();
+    }
+
+    pub fn get_current_font_name(&self) -> &str {
+        &self.current_font_name
+    }
+
+    fn require_default(&self) -> Font {
+        self.default_font
+            .clone()
+            .or_else(|| self.fonts.first().map(|f| f.font.clone()))
+            .expect("external-font build requires set_default_font before text rendering")
+    }
+
+    fn resolve_current_font(&self) -> Font {
+        let cur = self.current_font_name.as_str();
+        for loaded in &self.fonts {
+            if loaded.matches_name(cur) {
+                return loaded.font.clone();
+            }
+            if let Some(legacy_file_name) = Path::new(cur).file_name().and_then(|x| x.to_str()) {
+                if loaded.matches_name(legacy_file_name) {
+                    return loaded.font.clone();
+                }
+            }
+        }
+        self.require_default()
+    }
+
+    pub fn get_font(&self, id: i32) -> Font {
+        if let Some(idx) = self.forced_font_id {
+            if let Some(loaded) = self.fonts.get(idx as usize) {
+                return loaded.font.clone();
+            }
+        }
+        match id {
+            FONTFACE_CURRENT => self.resolve_current_font(),
+            _ if id >= 0 => self
+                .fonts
+                .get(id as usize)
+                .map(|loaded| loaded.font.clone())
+                .unwrap_or_else(|| self.require_default()),
+            _ => self.require_default(),
+        }
+    }
+
+    fn get_font_fallback_set(&self, id: i32) -> FontFallbackSet {
+        let primary = self.get_font(id);
+        let prefer_game_cjk = self.forced_font_id.is_none()
+            && matches!(
+                id,
+                FONTFACE_MS_GOTHIC
+                    | FONTFACE_MS_MINCHO
+                    | FONTFACE_MS_PGOTHIC
+                    | FONTFACE_MS_PMINCHO
+                    | FONTFACE_CURRENT
+            );
+        let mut preferred_cjk = Vec::new();
+        let mut fallbacks = Vec::with_capacity(self.fonts.len() + 1);
+        for loaded in &self.fonts {
+            if prefer_game_cjk {
+                preferred_cjk.push(loaded.font.clone());
+            }
+            fallbacks.push(loaded.font.clone());
+        }
+        if let Some(default) = &self.default_font {
+            fallbacks.push(default.clone());
+        }
+        FontFallbackSet::new(primary, preferred_cjk, fallbacks)
+    }
+
+    pub fn get_font_name(&self, id: i32) -> Option<String> {
+        match id {
+            FONTFACE_CURRENT => {
+                if self.current_font_name.is_empty() {
+                    None
+                } else {
+                    Some(self.current_font_name.clone())
+                }
+            }
+            FONTFACE_MS_GOTHIC => Some("MS Gothic".to_string()),
+            FONTFACE_MS_MINCHO => Some("MS Mincho".to_string()),
+            FONTFACE_MS_PGOTHIC => Some("MS PGothic".to_string()),
+            FONTFACE_MS_PMINCHO => Some("MS PMincho".to_string()),
+            _ if id >= 0 => self.fonts.get(id as usize).map(|f| f.name.clone()),
             _ => None,
         }
     }
@@ -4022,7 +4243,7 @@ mod hidpi_surface_tests {
     }
 }
 
-#[cfg(all(test, not(feature = "no_std")))]
+#[cfg(all(test, not(feature = "no_std"), not(feature = "external-font")))]
 mod font_enumerator_tests {
     use super::*;
 

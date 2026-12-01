@@ -1099,7 +1099,7 @@ pub mod rendering;
 pub mod rfvp_audio;
 #[cfg(all(not(feature = "no_std"), feature = "rfvp-os"))]
 pub mod rfvp_os_host;
-#[cfg(all(not(feature = "no_std"), feature = "gpu-render"))]
+#[cfg(all(not(feature = "no_std"), any(feature = "gpu-render", feature = "retrom-web")))]
 pub mod rfvp_render;
 pub mod script;
 #[cfg(all(not(feature = "no_std"), feature = "soft-render-desktop"))]
@@ -1130,10 +1130,10 @@ pub mod window;
 #[cfg(all(not(feature = "no_std"), target_arch = "wasm32", feature = "mp4"))]
 compile_error!("rfvp wasm build must use --no-default-features --features wasm");
 
-#[cfg(all(not(feature = "no_std"), target_arch = "wasm32"))]
+#[cfg(all(not(feature = "no_std"), target_arch = "wasm32", feature = "wasm"))]
 pub mod wasm_app_path;
 
-#[cfg(all(not(feature = "no_std"), target_arch = "wasm32"))]
+#[cfg(all(not(feature = "no_std"), target_arch = "wasm32", feature = "wasm"))]
 pub mod wasm_entry;
 
 #[cfg(all(not(feature = "no_std"), target_os = "ios"))]

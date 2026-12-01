@@ -426,6 +426,9 @@ impl LooseDir {
 
     /// The path on disk of `path` (as the script wrote it, `/`-separated), if the game directory
     /// has it. Names are matched without regard to case, as the original engine on Windows does.
+    /// If exact UTF-8 case-insensitive lookup misses on a non-ASCII name, also check Shift-JIS/GBK
+    /// raw-byte equivalence (handling CN-patched games whose loose filenames preserve original
+    /// codepage bytes decoded under a different locale).
     fn find(&self, path: &str) -> Option<String> {
         let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
         let mut listings = self.listings.lock().ok()?;
@@ -437,7 +440,15 @@ impl LooseDir {
                 .map(|name| (name.to_ascii_lowercase(), name))
                 .collect()
         });
-        let real = listing.get(&name.to_ascii_lowercase())?;
+        let real = listing.get(&name.to_ascii_lowercase()).or_else(|| {
+            if name.is_ascii() {
+                return None;
+            }
+            let candidates = legacy_encoding_equivalents(name);
+            candidates
+                .iter()
+                .find_map(|cand| listing.get(&cand.to_ascii_lowercase()))
+        })?;
         Some(if dir.is_empty() {
             real.clone()
         } else {
@@ -638,6 +649,25 @@ fn normalize_vfs_key(path: &str) -> String {
         .to_ascii_lowercase()
 }
 
+/// Produce alternative UTF-8 spellings for a non-ASCII filename that represent the same raw
+/// legacy codepage bytes across Shift-JIS and GBK (e.g. a CN-patched archive whose filesystem
+/// entry kept raw Shift-JIS bytes decoded as GBK, or vice versa).
+fn legacy_encoding_equivalents(name: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let pairs = [
+        (Nls::ShiftJIS, Nls::GBK),
+        (Nls::GBK, Nls::ShiftJIS),
+    ];
+    for (src_nls, dst_nls) in pairs {
+        let encoded = crate::text_codec::encode(src_nls, name);
+        let (redecoded, had_errors) = crate::text_codec::decode(dst_nls, &encoded);
+        if !had_errors && redecoded != name && !out.iter().any(|s| s == &redecoded) {
+            out.push(redecoded);
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     #[cfg(feature = "no_std")]
@@ -826,5 +856,14 @@ mod tests {
         let mut rest = Vec::new();
         stream.read_to_end(&mut rest).unwrap();
         assert_eq!(rest, b"456789");
+    }
+
+    #[test]
+    fn loose_files_match_legacy_codepage_equivalent_names() {
+        let mut vfs = Vfs::new(Nls::GBK).unwrap();
+        // Raw bytes 78 8b d6 8e 7e decode as "x禁止" in Shift-JIS and "x嬛巭" in GBK.
+        vfs.set_loose_dir(Some(dir(&[("graph/x禁止", b"override")])));
+        assert_eq!(vfs.read_file("graph/x嬛巭").unwrap(), b"override");
+        assert_eq!(vfs.read_file("graph/x禁止").unwrap(), b"override");
     }
 }

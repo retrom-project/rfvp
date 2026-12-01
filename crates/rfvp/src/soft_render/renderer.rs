@@ -79,6 +79,33 @@ impl SoftRenderer {
         self.stats
     }
 
+    pub fn pixels_rgba8(&self) -> &[u8] {
+        self.framebuffer.pixels()
+    }
+
+    /// Render the current scene (or reuse the last rendered framebuffer when `already_rendered`)
+    /// and downscale cleanly to `thumb_w x thumb_h` RGBA8 for native save thumbnails.
+    pub fn capture_thumbnail_rgba(&self, thumb_w: u32, thumb_h: u32) -> Vec<u8> {
+        let fb = &self.framebuffer;
+        let tw = thumb_w.max(1);
+        let th = thumb_h.max(1);
+        let (w, h) = (fb.width(), fb.height());
+        if fb.format() == PixelFormat::Rgba8 && fb.stride() == (w as usize) * 4 {
+            if w == tw && h == th {
+                return fb.pixels().to_vec();
+            }
+            return crate::host_api::soft_raster::downscale_rgba8(fb.pixels(), w, h, tw, th);
+        }
+        let Some(rgba) = self.framebuffer_rgba() else {
+            return vec![0u8; (tw as usize) * (th as usize) * 4];
+        };
+        if w == tw && h == th {
+            rgba.into_raw()
+        } else {
+            crate::host_api::soft_raster::downscale_rgba8(rgba.as_raw(), w, h, tw, th)
+        }
+    }
+
     pub fn render_frame(
         &mut self,
         motion: &MotionManager,
@@ -837,6 +864,22 @@ impl SoftRenderer {
         color: Vec4,
         texture: TextureRef<'_>,
     ) -> Result<(), SoftRenderError> {
+        if color.w <= 0.0 || dst_w <= 0.0 || dst_h <= 0.0 {
+            return Ok(());
+        }
+        // Fast path: axis-aligned quads (zero rotation/skew, positive scale) cover nearly all
+        // VN backgrounds, sprites, text boxes, UI buttons, and color tiles.
+        let no_rot = model.x_axis.y.abs() <= 1e-5
+            && model.y_axis.x.abs() <= 1e-5
+            && model.x_axis.x > 0.0
+            && model.y_axis.y > 0.0;
+        if no_rot && self.framebuffer.format() == PixelFormat::Rgba8 {
+            self.draw_axis_aligned_rgba8(model, dst_w, dst_h, uv0, uv1, color, texture);
+            self.stats.quad_count += 1;
+            self.stats.draw_calls += 1;
+            return Ok(());
+        }
+
         let p0 = model.transform_point3(vec3(0.0, dst_h, 0.0)).truncate();
         let p1 = model.transform_point3(vec3(0.0, 0.0, 0.0)).truncate();
         let p2 = model.transform_point3(vec3(dst_w, dst_h, 0.0)).truncate();
@@ -866,6 +909,240 @@ impl SoftRenderer {
         self.stats.quad_count += 1;
         self.stats.draw_calls += 1;
         Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_axis_aligned_rgba8(
+        &mut self,
+        model: Mat4,
+        dst_w: f32,
+        dst_h: f32,
+        uv0: Vec2,
+        uv1: Vec2,
+        color: Vec4,
+        texture: TextureRef<'_>,
+    ) {
+        let x0f = model.w_axis.x;
+        let y0f = model.w_axis.y;
+        let x1f = x0f + model.x_axis.x * dst_w;
+        let y1f = y0f + model.y_axis.y * dst_h;
+        let fb_w = self.framebuffer.width() as i32;
+        let fb_h = self.framebuffer.height() as i32;
+        let min_x = (x0f.floor() as i32).max(0);
+        let min_y = (y0f.floor() as i32).max(0);
+        let max_x = (x1f.ceil() as i32).min(fb_w);
+        let max_y = (y1f.ceil() as i32).min(fb_h);
+        if min_x >= max_x || min_y >= max_y {
+            return;
+        }
+
+        let cr = (color.x.clamp(0.0, 1.0) * 255.0).round() as u32;
+        let cg = (color.y.clamp(0.0, 1.0) * 255.0).round() as u32;
+        let cb = (color.z.clamp(0.0, 1.0) * 255.0).round() as u32;
+        let ca = (color.w.clamp(0.0, 1.0) * 255.0).round() as u32;
+        if ca == 0 {
+            return;
+        }
+        let additive = self.additive;
+        let stride = self.framebuffer.stride();
+        let dst_pixels = self.framebuffer.pixels_mut();
+
+        let src_img = match texture {
+            TextureRef::White => {
+                if !additive && ca == 255 {
+                    let px = [cr as u8, cg as u8, cb as u8, 255];
+                    for y in min_y..max_y {
+                        let row = (y as usize) * stride;
+                        for x in min_x..max_x {
+                            let off = row + (x as usize) * 4;
+                            dst_pixels[off..off + 4].copy_from_slice(&px);
+                        }
+                    }
+                } else {
+                    let inv = 255 - ca;
+                    let sr_a = cr * ca;
+                    let sg_a = cg * ca;
+                    let sb_a = cb * ca;
+                    for y in min_y..max_y {
+                        let row = (y as usize) * stride;
+                        for x in min_x..max_x {
+                            let off = row + (x as usize) * 4;
+                            if additive {
+                                dst_pixels[off] = (dst_pixels[off] as u32 + ((sr_a + 127) / 255)).min(255) as u8;
+                                dst_pixels[off + 1] = (dst_pixels[off + 1] as u32 + ((sg_a + 127) / 255)).min(255) as u8;
+                                dst_pixels[off + 2] = (dst_pixels[off + 2] as u32 + ((sb_a + 127) / 255)).min(255) as u8;
+                            } else {
+                                dst_pixels[off] = ((sr_a + dst_pixels[off] as u32 * inv + 127) / 255) as u8;
+                                dst_pixels[off + 1] = ((sg_a + dst_pixels[off + 1] as u32 * inv + 127) / 255) as u8;
+                                dst_pixels[off + 2] = ((sb_a + dst_pixels[off + 2] as u32 * inv + 127) / 255) as u8;
+                                dst_pixels[off + 3] = 255;
+                            }
+                        }
+                    }
+                }
+                return;
+            }
+            TextureRef::PrevFrame(image) => image,
+            TextureRef::Graph { image, .. } => image,
+        };
+
+        let Some(rgba_img) = src_img.as_rgba8() else {
+            // Non-RGBA8 DynamicImage fallback (rare): use triangle path.
+            let p0 = model.transform_point3(vec3(0.0, dst_h, 0.0)).truncate();
+            let p1 = model.transform_point3(vec3(0.0, 0.0, 0.0)).truncate();
+            let p2 = model.transform_point3(vec3(dst_w, dst_h, 0.0)).truncate();
+            let p3 = model.transform_point3(vec3(dst_w, 0.0, 0.0)).truncate();
+            let v0 = Vertex { pos: p0, color, uv: vec2(uv0.x, uv1.y) };
+            let v1 = Vertex { pos: p1, color, uv: vec2(uv0.x, uv0.y) };
+            let v2 = Vertex { pos: p2, color, uv: vec2(uv1.x, uv1.y) };
+            let v3 = Vertex { pos: p3, color, uv: vec2(uv1.x, uv0.y) };
+            self.raster_triangle(v0, v1, v2, texture);
+            self.raster_triangle(v2, v1, v3, texture);
+            return;
+        };
+
+        let (tw, th) = rgba_img.dimensions();
+        if tw == 0 || th == 0 {
+            return;
+        }
+        let src_raw = rgba_img.as_raw();
+        let src_stride = (tw as usize) * 4;
+        let span_x = (x1f - x0f).max(1e-5);
+        let span_y = (y1f - y0f).max(1e-5);
+        let u_start = uv0.x * tw as f32;
+        let u_span = (uv1.x - uv0.x) * tw as f32;
+        let v_start = uv0.y * th as f32;
+        let v_span = (uv1.y - uv0.y) * th as f32;
+
+        let du = u_span / span_x;
+        let dv = v_span / span_y;
+        let unit_scale = (du - 1.0).abs() <= 1e-4 && (dv - 1.0).abs() <= 1e-4;
+        let white_tint = cr == 255 && cg == 255 && cb == 255;
+
+        if unit_scale && white_tint {
+            let sx_base = (u_start + (min_x as f32 + 0.5 - x0f) * du).floor() as i32;
+            let sy_base = (v_start + (min_y as f32 + 0.5 - y0f) * dv).floor() as i32;
+            let tw_i = tw as i32;
+            let th_i = th as i32;
+            let count = (max_x - min_x) as usize;
+
+            for row_i in 0..(max_y - min_y) as usize {
+                let sy = (sy_base + row_i as i32).clamp(0, th_i - 1) as usize;
+                let srow = &src_raw[sy * src_stride..sy * src_stride + src_stride];
+                let dy = (min_y as usize) + row_i;
+                let drow = &mut dst_pixels[dy * stride + (min_x as usize) * 4..dy * stride + (max_x as usize) * 4];
+
+                if sx_base >= 0 && sx_base + count as i32 <= tw_i {
+                    let src_slice = &srow[(sx_base as usize) * 4..(sx_base as usize + count) * 4];
+                    if !additive && ca == 255 {
+                        for (d, s) in drow.chunks_exact_mut(4).zip(src_slice.chunks_exact(4)) {
+                            let a = s[3] as u32;
+                            if a == 0 {
+                                continue;
+                            }
+                            if a == 255 {
+                                d.copy_from_slice(s);
+                            } else {
+                                let inv = 255 - a;
+                                d[0] = ((s[0] as u32 * a + d[0] as u32 * inv + 127) / 255) as u8;
+                                d[1] = ((s[1] as u32 * a + d[1] as u32 * inv + 127) / 255) as u8;
+                                d[2] = ((s[2] as u32 * a + d[2] as u32 * inv + 127) / 255) as u8;
+                                d[3] = 255;
+                            }
+                        }
+                    } else if !additive {
+                        for (d, s) in drow.chunks_exact_mut(4).zip(src_slice.chunks_exact(4)) {
+                            let a = (s[3] as u32 * ca + 127) / 255;
+                            if a == 0 {
+                                continue;
+                            }
+                            let inv = 255 - a;
+                            d[0] = ((s[0] as u32 * a + d[0] as u32 * inv + 127) / 255) as u8;
+                            d[1] = ((s[1] as u32 * a + d[1] as u32 * inv + 127) / 255) as u8;
+                            d[2] = ((s[2] as u32 * a + d[2] as u32 * inv + 127) / 255) as u8;
+                            d[3] = 255;
+                        }
+                    } else {
+                        for (d, s) in drow.chunks_exact_mut(4).zip(src_slice.chunks_exact(4)) {
+                            let a = if ca == 255 { s[3] as u32 } else { (s[3] as u32 * ca + 127) / 255 };
+                            if a == 0 {
+                                continue;
+                            }
+                            d[0] = (d[0] as u32 + ((s[0] as u32 * a + 127) / 255)).min(255) as u8;
+                            d[1] = (d[1] as u32 + ((s[1] as u32 * a + 127) / 255)).min(255) as u8;
+                            d[2] = (d[2] as u32 + ((s[2] as u32 * a + 127) / 255)).min(255) as u8;
+                        }
+                    }
+                    continue;
+                }
+
+                for col in 0..count {
+                    let sx = (sx_base + col as i32).clamp(0, tw_i - 1) as usize * 4;
+                    let a = (srow[sx + 3] as u32 * ca + 127) / 255;
+                    if a == 0 {
+                        continue;
+                    }
+                    let off = col * 4;
+                    if additive {
+                        drow[off] = (drow[off] as u32 + ((srow[sx] as u32 * a + 127) / 255)).min(255) as u8;
+                        drow[off + 1] = (drow[off + 1] as u32 + ((srow[sx + 1] as u32 * a + 127) / 255)).min(255) as u8;
+                        drow[off + 2] = (drow[off + 2] as u32 + ((srow[sx + 2] as u32 * a + 127) / 255)).min(255) as u8;
+                    } else if a == 255 {
+                        drow[off..off + 4].copy_from_slice(&srow[sx..sx + 4]);
+                    } else {
+                        let inv = 255 - a;
+                        drow[off] = ((srow[sx] as u32 * a + drow[off] as u32 * inv + 127) / 255) as u8;
+                        drow[off + 1] = ((srow[sx + 1] as u32 * a + drow[off + 1] as u32 * inv + 127) / 255) as u8;
+                        drow[off + 2] = ((srow[sx + 2] as u32 * a + drow[off + 2] as u32 * inv + 127) / 255) as u8;
+                        drow[off + 3] = 255;
+                    }
+                }
+            }
+            return;
+        }
+
+        // Scaled axis-aligned blit with fixed-point stepping.
+        let tw_max = (tw - 1) as i32;
+        let th_max = (th - 1) as i32;
+        let du_fp = (du * 65536.0) as i64;
+        let u0_fp = ((u_start + (min_x as f32 + 0.5 - x0f) * du) * 65536.0) as i64;
+        let dv_fp = (dv * 65536.0) as i64;
+        let mut v_fp = ((v_start + (min_y as f32 + 0.5 - y0f) * dv) * 65536.0) as i64;
+
+        for y in min_y..max_y {
+            let sy = ((v_fp >> 16) as i32).clamp(0, th_max) as usize;
+            v_fp += dv_fp;
+            let srow = &src_raw[sy * src_stride..sy * src_stride + src_stride];
+            let drow = &mut dst_pixels[(y as usize) * stride + (min_x as usize) * 4..(y as usize) * stride + (max_x as usize) * 4];
+            let mut u_fp = u0_fp;
+            for d in drow.chunks_exact_mut(4) {
+                let sx = ((u_fp >> 16) as i32).clamp(0, tw_max) as usize * 4;
+                u_fp += du_fp;
+                let a = (srow[sx + 3] as u32 * ca + 127) / 255;
+                if a == 0 {
+                    continue;
+                }
+                let sr = if white_tint { srow[sx] as u32 } else { (srow[sx] as u32 * cr + 127) / 255 };
+                let sg = if white_tint { srow[sx + 1] as u32 } else { (srow[sx + 1] as u32 * cg + 127) / 255 };
+                let sb = if white_tint { srow[sx + 2] as u32 } else { (srow[sx + 2] as u32 * cb + 127) / 255 };
+                if additive {
+                    d[0] = (d[0] as u32 + ((sr * a + 127) / 255)).min(255) as u8;
+                    d[1] = (d[1] as u32 + ((sg * a + 127) / 255)).min(255) as u8;
+                    d[2] = (d[2] as u32 + ((sb * a + 127) / 255)).min(255) as u8;
+                } else if a == 255 {
+                    d[0] = sr as u8;
+                    d[1] = sg as u8;
+                    d[2] = sb as u8;
+                    d[3] = 255;
+                } else {
+                    let inv = 255 - a;
+                    d[0] = ((sr * a + d[0] as u32 * inv + 127) / 255) as u8;
+                    d[1] = ((sg * a + d[1] as u32 * inv + 127) / 255) as u8;
+                    d[2] = ((sb * a + d[2] as u32 * inv + 127) / 255) as u8;
+                    d[3] = 255;
+                }
+            }
+        }
     }
 
     fn fill_rect(&mut self, x: f32, y: f32, w: f32, h: f32, color: Vec4) {
