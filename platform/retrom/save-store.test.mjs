@@ -42,9 +42,9 @@ test("system-only update defers sync until delay or immediate pause flush", () =
   const first = store.export();
   store.acknowledge(first.revision);
 
-  const t0 = Date.now();
   store.write("save/rfvp_global.bin", new Uint8Array(128).fill(0x77));
-  assert.equal(store.status(t0, false).changed, false);
-  assert.equal(store.status(t0, true).changed, true);
-  assert.equal(store.status(t0 + systemSyncDelayMs, false).changed, true);
+  const t1 = store.changedAt;
+  assert.equal(store.status(t1, false).changed, false);
+  assert.equal(store.status(t1, true).changed, true);
+  assert.equal(store.status(t1 + systemSyncDelayMs, false).changed, true);
 });
