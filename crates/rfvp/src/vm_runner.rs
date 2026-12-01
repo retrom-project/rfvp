@@ -119,6 +119,11 @@ impl VmRunner {
                         Ok(Some(s)) => {
                             if let Err(e) = s.apply(game, &mut self.tm) {
                                 log::error!("load: apply SaveStateSnapshotV1 failed: {:#}", e);
+                            } else {
+                                // Sync `local_saved` with the loaded checkpoint so an immediate
+                                // `Q.SAVE` or `SAVE` before advancing a line saves this restored
+                                // scene instead of stale pre-load state (e.g. Title Screen).
+                                game.save_manager.set_local_savedata(bytes);
                             }
                         }
                         Ok(None) => {

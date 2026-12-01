@@ -445,6 +445,9 @@ impl RfvpSession {
 
     fn process_pending_saves(&mut self) {
         let nls = self.game_data.get_nls();
+        self.game_data
+            .save_manager_mut()
+            .set_wall_time(Some(current_wall_time()));
         // 1. Commit already-prepared local_saved if SaveWrite(slot) arrived.
         if let Ok(true) = self
             .game_data
@@ -1003,5 +1006,100 @@ mod tests {
         ));
         assert!(present::is_software_renderer_name("Mesa llvmpipe"));
         assert!(!present::is_software_renderer_name("NVIDIA GeForce RTX 4090"));
+    }
+
+    #[test]
+    fn save_create_then_load_then_quick_save_writes_restored_scene_not_stale_title() {
+        use rfvp::host_api::RfvpStorage;
+        use rfvp::script::Variant;
+        use rfvp::subsystem::components::syscalls::legacy::save_quick;
+        use rfvp::subsystem::components::syscalls::saveload::{load, save_create, save_write};
+        use rfvp::subsystem::resources::save_manager::SaveItem;
+
+        let overlay = Arc::new(SaveOverlayStorage::new_memory(vec![]));
+        let mut gd = GameData::default();
+        gd.set_nls(Nls::UTF8);
+        gd.save_manager_mut().set_storage(Some(overlay.clone()));
+        gd.save_manager_mut().set_thumb_size(4, 4);
+
+        let mut vm = VmRunner::new(ThreadManager::new());
+        let hcb = build_synthetic_hcb(b"Title", &[b"LineA"]);
+        let mut parser = Parser::from_bytes(hcb, Nls::UTF8).unwrap();
+
+        // 1. Save Scene A into Standard Slot 0 (distinct blue thumbnail, "Scene A" script text).
+        gd.save_manager_mut().set_current_title("Scene A Title".to_string());
+        gd.save_manager_mut().set_current_script_content("Scene A Dialogue".to_string());
+        gd.save_manager_mut().set_wall_time(Some(WallTime {
+            year: 2026, month: 12, day: 1, day_of_week: 2, hour: 10, minute: 0,
+        }));
+        save_create(&mut gd, &Variant::Int(3), &Variant::Nil).unwrap();
+        let vm_snap_a = vm.thread_manager().capture_snapshot_v1();
+        gd.save_manager_mut().set_pending_vm_snapshot(vm_snap_a);
+        let state_a = SaveStateSnapshotV1::capture(&mut gd);
+        let scene_a_thumb: Vec<u8> = [10u8, 40, 220, 255].repeat(16);
+        gd.save_manager_mut()
+            .finalize_local_savedata_prepare(Nls::UTF8, 4, 4, &scene_a_thumb, Some(&state_a))
+            .unwrap();
+        save_write(&mut gd, &Variant::Int(0)).unwrap();
+        assert!(gd.save_manager_mut().try_commit_local_savedata(Nls::UTF8).unwrap());
+        gd.save_manager_mut().consume_save_write_result();
+
+        // 2. Simulate Title -> CONTINUE calling SaveCreate(3, 800) AND SaveCreate(3, nil) with
+        //    stale Title Screen state (red thumbnail, "Title Screen" text).
+        gd.save_manager_mut().set_current_title("Title Screen".to_string());
+        gd.save_manager_mut().set_current_script_content("Title Screen".to_string());
+        save_create(&mut gd, &Variant::Int(3), &Variant::Int(800)).unwrap();
+        assert_eq!(gd.save_manager().pending_save_capture(), Some((800, 4, 4)));
+        let title_thumb: Vec<u8> = [230u8, 20, 20, 255].repeat(16);
+        let state_title = SaveStateSnapshotV1::capture(&mut gd);
+        gd.save_manager_mut()
+            .finalize_save_write(Nls::UTF8, 4, 4, &title_thumb, Some(&state_title))
+            .unwrap();
+        gd.save_manager_mut().consume_save_write_result();
+
+        // Also poison `local_saved_bytes` via SaveCreate(3, nil) on Title Screen.
+        save_create(&mut gd, &Variant::Int(3), &Variant::Nil).unwrap();
+        gd.save_manager_mut()
+            .finalize_local_savedata_prepare(Nls::UTF8, 4, 4, &title_thumb, Some(&state_title))
+            .unwrap();
+
+        // 3. Load Standard Slot 0 (Scene A) via `Load(0)` + `VmRunner::tick`.
+        load(&mut gd, &Variant::Int(0)).unwrap();
+        assert!(!gd.save_manager().has_local_saved(), "request_load must clear stale local_saved");
+        vm.tick(&mut gd, &mut parser, 16).unwrap();
+        assert!(gd.save_manager().has_local_saved(), "successful load should sync local_saved to restored Scene A");
+
+        // 4. Immediately trigger Q.SAVE (`SaveWrite(902)`) at Scene A with updated wall time.
+        gd.save_manager_mut().set_wall_time(Some(WallTime {
+            year: 2026, month: 12, day: 2, day_of_week: 3, hour: 4, minute: 29,
+        }));
+        save_write(&mut gd, &Variant::Int(902)).unwrap();
+        assert!(gd.save_manager_mut().try_commit_local_savedata(Nls::UTF8).unwrap());
+        gd.save_manager_mut().consume_save_write_result();
+
+        // Verify slot 902 has Scene A's blue thumbnail & text (NOT stale red Title Screen!) + fresh timestamp.
+        let qbytes = overlay.read("save/rfvp_s902.bin").unwrap();
+        let qitem = SaveItem::load_from_mem(&qbytes, Nls::UTF8).unwrap();
+        assert_eq!(qitem.title, "Scene A Title");
+        assert_eq!(qitem.script_content, "Scene A Dialogue");
+        assert_eq!((qitem.year, qitem.month, qitem.day, qitem.hour, qitem.minute), (2026, 12, 2, 4, 29));
+        let qthumb = SaveItem::read_thumb_texture_from_mem(&qbytes, 4, 4).unwrap();
+        assert_eq!(qthumb, scene_a_thumb);
+
+        // 5. Verify legacy `SaveQuick(0)` ALWAYS forces fresh capture instead of reusing cached local_saved.
+        gd.save_manager_mut().set_current_title("Legacy Fresh".to_string());
+        gd.save_manager_mut().set_current_script_content("Legacy Live Line".to_string());
+        save_quick(&mut gd, &Variant::Int(0)).unwrap();
+        assert!(!gd.save_manager_mut().try_commit_local_savedata(Nls::UTF8).unwrap());
+        assert_eq!(gd.save_manager().pending_save_capture(), Some((0, 4, 4)));
+        let live_green: Vec<u8> = [20u8, 220, 40, 255].repeat(16);
+        gd.save_manager_mut()
+            .finalize_save_write(Nls::UTF8, 4, 4, &live_green, Some(&state_a))
+            .unwrap();
+        gd.save_manager_mut().consume_save_write_result();
+        let legacy_bytes = overlay.read("save/rfvp_s000.bin").unwrap();
+        let legacy_item = SaveItem::load_from_mem(&legacy_bytes, Nls::UTF8).unwrap();
+        assert_eq!(legacy_item.title, "Legacy Fresh");
+        assert_eq!(SaveItem::read_thumb_texture_from_mem(&legacy_bytes, 4, 4).unwrap(), live_green);
     }
 }

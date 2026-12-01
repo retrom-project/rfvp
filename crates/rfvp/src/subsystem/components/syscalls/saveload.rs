@@ -55,21 +55,23 @@ pub fn save_create(game_data: &mut GameData, fnid: &Variant, value: &Variant) ->
             }
         }
         3 => {
-            // Original engine behavior (from exe reverse): SaveCreate(fnid=3) prepares an in-memory
-            // save payload (`local_saved`). The save/load UI can then call SaveWrite(slot) to
-            // commit this payload to disk without capturing the menu overlay.
-            game_data.save_manager.request_prepare_local_savedata();
-
+            // Original engine behavior (from exe reverse):
+            // - `SaveCreate(3, nil)` prepares an in-memory save payload (`local_saved`) so the
+            //   save/load UI can later call `SaveWrite(slot)` without capturing the menu overlay.
+            // - `SaveCreate(3, slot)` writes a fresh capture directly to `slot` (e.g. slot 800
+            //   on Title -> Continue, or 901/904/906 auto-saves) without polluting `local_saved`.
             if let Variant::Int(slot) = value {
                 let slot = *slot as u32;
                 if (0..1000).contains(&slot) {
-                    // Request committing the prepared payload to a concrete slot.
-                    game_data.save_manager.set_savedata_requested(true);
-                    game_data.save_manager.set_current_save_slot(slot);
+                    game_data.save_manager.request_direct_save_write(slot);
+                } else {
+                    game_data.save_manager.request_prepare_local_savedata();
                 }
+            } else {
+                game_data.save_manager.request_prepare_local_savedata();
             }
 
-            // Break the current context so the host loop can prepare `local_saved` immediately.
+            // Break the current context so the host loop can capture/write immediately.
             game_data.thread_wrapper.should_break();
         }
         _ => {

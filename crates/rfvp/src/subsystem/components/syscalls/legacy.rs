@@ -19,7 +19,7 @@ use crate::subsystem::world::GameData;
 use crate::utils::stable_hash::StableHashMap;
 
 use super::movie::movie_play;
-use super::saveload::{load, save_write};
+use super::saveload::load;
 use super::text::text_suspend_chr;
 use super::{get_var, Syscaller};
 
@@ -494,7 +494,11 @@ pub fn save_quick(game_data: &mut GameData, slot: &Variant) -> Result<Variant> {
     let Some(slot) = get_quick_slot(slot) else {
         return Ok(Variant::Nil);
     };
-    save_write(game_data, &Variant::Int(slot))
+    // Legacy SaveQuick saves live state directly without a prior SaveCreate(3, nil);
+    // always force a fresh capture so stale cached `local_saved` is never written.
+    game_data.save_manager.request_direct_save_write(slot as u32);
+    game_data.thread_wrapper.should_break();
+    Ok(Variant::Nil)
 }
 
 /// SaveLoadMenu only toggled the old native menu shell around the title flow.
