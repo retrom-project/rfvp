@@ -803,18 +803,31 @@ pub fn select_script(storage: &RemoteStorage, text_encoding: &str) -> Result<Sel
         }
         let is_bch = lower.ends_with(".bch");
         let is_hcb = lower.ends_with(".hcb");
-        if !is_bch && !is_hcb {
+        let is_pck = lower.ends_with(".pck");
+        if !is_bch && !is_hcb && !is_pck {
             continue;
         }
-        let Ok(bytes) = storage.read_entry_all(entry) else {
+        if is_pck && entry.size > 32 * 1024 * 1024 {
             continue;
+        }
+        let Ok(raw_bytes) = storage.read_entry_all(entry) else {
+            continue;
+        };
+        let bytes = if is_pck {
+            let Some(decompressed) = rfvp::script::parser::decompress_zlib_hcb_pck(&raw_bytes)
+            else {
+                continue;
+            };
+            decompressed
+        } else {
+            raw_bytes
         };
         let Some((_, sys_desc_end)) = parse_hcb_layout(&bytes) else {
             continue;
         };
         let is_dot_patched = lower.starts_with('.') && is_hcb;
         let has_trampoline = bytes.len() > sys_desc_end + 8;
-        let is_patched = is_bch || is_dot_patched || has_trampoline;
+        let is_patched = is_bch || is_pck || is_dot_patched || has_trampoline;
         candidates.push((is_patched, entry.path.clone(), bytes));
     }
 

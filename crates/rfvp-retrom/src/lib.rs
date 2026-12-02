@@ -1122,4 +1122,69 @@ mod tests {
         assert_eq!(legacy_item.title, "Legacy Fresh");
         assert_eq!(SaveItem::read_thumb_texture_from_mem(&legacy_bytes, 4, 4).unwrap(), live_green);
     }
+
+    #[test]
+    fn select_script_prefers_valid_zlib_pck_hcb_in_auto_and_sjis_hcb_when_explicit() {
+        // Minimal valid zlib-wrapped HCB container: [u32 uncomp_len][u32 comp_len][zlib].
+        // Construct an uncompressed RFC 1950 zlib stream (stored deflate block + Adler-32)
+        // so rfvp-retrom tests need zero extra dev-dependencies.
+        fn wrap_stored_zlib_pck(payload: &[u8]) -> Vec<u8> {
+            assert!(payload.len() <= u16::MAX as usize);
+            let mut z = Vec::with_capacity(payload.len() + 11);
+            z.push(0x78); // CMF: deflate, 32K window
+            z.push(0x01); // FLG: (0x7801 % 31 == 0)
+            z.push(0x01); // BFINAL=1, BTYPE=00 (stored)
+            let len = payload.len() as u16;
+            z.extend_from_slice(&len.to_le_bytes());
+            z.extend_from_slice(&(!len).to_le_bytes());
+            z.extend_from_slice(payload);
+            let (mut s1, mut s2) = (1u32, 0u32);
+            for &b in payload {
+                s1 = (s1 + b as u32) % 65521;
+                s2 = (s2 + s1) % 65521;
+            }
+            let adler = (s2 << 16) | s1;
+            z.extend_from_slice(&adler.to_be_bytes());
+            let mut out = Vec::with_capacity(8 + z.len());
+            out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(z.len() as u32).to_le_bytes());
+            out.extend_from_slice(&z);
+            out
+        }
+
+        let (sjis_title, _, _) = encoding_rs::SHIFT_JIS.encode("白き永遠");
+        let (sjis_line, _, _) = encoding_rs::SHIFT_JIS.encode("おはようございます。雪が降っていますね。");
+        let jp_hcb = build_synthetic_hcb(&sjis_title, &[&sjis_line]);
+
+        let (gbk_title, _, _) = encoding_rs::GBK.encode("白色永恒汉化测试");
+        let (gbk_line, _, _) = encoding_rs::GBK.encode("今天下雪了，大家一起去庭院看雪吧。");
+        let cn_hcb = build_synthetic_hcb(&gbk_title, &[&gbk_line]);
+        let cn_pck = wrap_stored_zlib_pck(&cn_hcb);
+
+        let mut data = HashMap::new();
+        data.insert(0u32, jp_hcb.clone());
+        data.insert(1u32, cn_pck.clone());
+        data.insert(2u32, b"not a valid pck container".to_vec());
+        let storage = RemoteStorage::new(
+            vec![
+                ("script.hcb".to_string(), jp_hcb.len() as u64),
+                ("script_cn.pck".to_string(), cn_pck.len() as u64),
+                ("unrelated.pck".to_string(), 25),
+            ],
+            Arc::new(MemReader(data)),
+        );
+
+        let auto_sel = select_script(&storage, "auto").unwrap();
+        assert_eq!(auto_sel.path, "script_cn.pck");
+        assert_eq!(auto_sel.nls, Nls::GBK);
+        assert_eq!(auto_sel.bytes, cn_hcb);
+
+        let sjis_sel = select_script(&storage, "cp932").unwrap();
+        assert_eq!(sjis_sel.path, "script.hcb");
+        assert_eq!(sjis_sel.nls, Nls::ShiftJIS);
+
+        let gbk_sel = select_script(&storage, "gbk").unwrap();
+        assert_eq!(gbk_sel.path, "script_cn.pck");
+        assert_eq!(gbk_sel.nls, Nls::GBK);
+    }
 }

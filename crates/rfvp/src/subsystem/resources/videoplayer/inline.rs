@@ -1,5 +1,5 @@
 use std::collections::VecDeque;
-use std::io::Read;
+use std::io::{Read, Seek};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -471,39 +471,119 @@ impl MovieSource for MpegPlayback {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MovieContainer {
+    Wmv,
+    Mpeg,
+}
+
+const ASF_HEADER_GUID: [u8; 16] = [
+    0x30, 0x26, 0xB2, 0x75, 0x8E, 0x66, 0xCF, 0x11,
+    0xA6, 0xD9, 0x00, 0xAA, 0x00, 0x62, 0xCE, 0x6C,
+];
+
+fn sniff_movie_container(header: &[u8]) -> Option<MovieContainer> {
+    if header.len() >= ASF_HEADER_GUID.len() && header[..16] == ASF_HEADER_GUID {
+        return Some(MovieContainer::Wmv);
+    }
+    if header.len() >= 4
+        && header[0] == 0x00
+        && header[1] == 0x00
+        && header[2] == 0x01
+        && (header[3] == 0xBA
+            || header[3] == 0xB3
+            || header[3] == 0xB8
+            || (0xE0..=0xEF).contains(&header[3]))
+    {
+        return Some(MovieContainer::Mpeg);
+    }
+    if header.len() >= 189 && header[0] == 0x47 && header[188] == 0x47 {
+        return Some(MovieContainer::Mpeg);
+    }
+    None
+}
+
 /// Open a movie for the inline decoders, streaming directly from the VFS in bounded chunks.
 pub(super) fn open(request: &MovieRequest<'_>) -> Result<Box<dyn MovieSource>> {
+    use std::io::SeekFrom;
+
     let name = request.name;
     let ext = Path::new(name)
         .extension()
         .and_then(|s| s.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
-    let is_wmv = ext == "wmv" || ext == "asf";
-    let is_mpeg = matches!(
+    let ext_container = if ext == "wmv" || ext == "asf" {
+        Some(MovieContainer::Wmv)
+    } else if matches!(
         ext.as_str(),
         "mpg" | "mpeg" | "m2v" | "ts" | "ps" | "vob" | "dat"
-    );
-    if !is_wmv && !is_mpeg {
-        return Err(anyhow!(
-            "unsupported movie format for the inline decoders: {name}"
-        ));
-    }
+    ) {
+        Some(MovieContainer::Mpeg)
+    } else {
+        None
+    };
 
-    let stream = request
+    let mut stream = request
         .vfs
         .open_stream(name)
         .with_context(|| format!("open movie stream {name}"))?;
+
+    let container = match ext_container {
+        Some(c) => c,
+        None => {
+            let mut probe = [0u8; 192];
+            let mut filled = 0usize;
+            while filled < probe.len() {
+                match stream.read(&mut probe[filled..]) {
+                    Ok(0) => break,
+                    Ok(n) => filled += n,
+                    Err(e) => return Err(e).with_context(|| format!("probe movie header {name}")),
+                }
+            }
+            stream
+                .seek(SeekFrom::Start(0))
+                .with_context(|| format!("rewind movie stream {name}"))?;
+            sniff_movie_container(&probe[..filled]).ok_or_else(|| {
+                anyhow!("unsupported movie format for the inline decoders: {name}")
+            })?
+        }
+    };
+
     let audio = request.audio.clone();
     let (w, h) = (request.screen_w, request.screen_h);
-    Ok(if is_wmv {
-        let audio_stream = if audio.is_some() {
-            request.vfs.open_stream(name).ok()
-        } else {
-            None
-        };
-        Box::new(WmvPlayback::open_stream(stream, audio_stream, audio, w, h)?)
-    } else {
-        Box::new(MpegPlayback::open_stream(stream, audio, w, h)?)
+    Ok(match container {
+        MovieContainer::Wmv => {
+            let audio_stream = if audio.is_some() {
+                request.vfs.open_stream(name).ok()
+            } else {
+                None
+            };
+            Box::new(WmvPlayback::open_stream(stream, audio_stream, audio, w, h)?)
+        }
+        MovieContainer::Mpeg => Box::new(MpegPlayback::open_stream(stream, audio, w, h)?),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sniff_movie_container_detects_asf_mpeg_ps_mpeg_ts_without_extension() {
+        assert_eq!(sniff_movie_container(&ASF_HEADER_GUID), Some(MovieContainer::Wmv));
+        assert_eq!(
+            sniff_movie_container(&[0x00, 0x00, 0x01, 0xBA, 0x44, 0x00]),
+            Some(MovieContainer::Mpeg)
+        );
+        assert_eq!(
+            sniff_movie_container(&[0x00, 0x00, 0x01, 0xB3, 0x32, 0x02]),
+            Some(MovieContainer::Mpeg)
+        );
+        let mut ts = [0u8; 192];
+        ts[0] = 0x47;
+        ts[188] = 0x47;
+        assert_eq!(sniff_movie_container(&ts), Some(MovieContainer::Mpeg));
+        assert_eq!(sniff_movie_container(b"not a video header"), None);
+    }
 }

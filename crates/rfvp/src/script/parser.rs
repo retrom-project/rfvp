@@ -509,6 +509,41 @@ impl Parser {
     }
 }
 
+/// Structurally validate and decompress a zlib-wrapped FVP HCB container (`.pck`:
+/// `[u32_le uncomp_len][u32_le comp_len][zlib stream]`).
+///
+/// Enforces exact container framing (`8 + comp_len == bytes.len()`), zlib header signature,
+/// bounded output size (`<= 64 MiB`), and exact decompressed byte length.
+#[cfg(all(feature = "zlib-flate2", not(feature = "old_school")))]
+pub fn decompress_zlib_hcb_pck(bytes: &[u8]) -> Option<Vec<u8>> {
+    const MAX_HCB_BYTES: usize = 64 * 1024 * 1024;
+    if bytes.len() < 10 {
+        return None;
+    }
+    let uncomp_len = u32::from_le_bytes(bytes[0..4].try_into().ok()?) as usize;
+    let comp_len = u32::from_le_bytes(bytes[4..8].try_into().ok()?) as usize;
+    if uncomp_len < 16
+        || uncomp_len > MAX_HCB_BYTES
+        || comp_len < 2
+        || 8usize.checked_add(comp_len)? != bytes.len()
+    {
+        return None;
+    }
+    // RFC 1950 zlib CMF: compression method low nibble == 8 (deflate) and (CMF*256 + FLG) % 31 == 0.
+    let cmf = bytes[8] as u16;
+    let flg = bytes[9] as u16;
+    if (cmf & 0x0f) != 8 || ((cmf << 8) | flg) % 31 != 0 {
+        return None;
+    }
+    let mut decoder = flate2::read::ZlibDecoder::new(&bytes[8..]).take((uncomp_len + 1) as u64);
+    let mut out = Vec::with_capacity(uncomp_len);
+    decoder.read_to_end(&mut out).ok()?;
+    if out.len() != uncomp_len {
+        return None;
+    }
+    Some(out)
+}
+
 #[cfg(all(test, feature = "zlib-flate2", not(feature = "old_school")))]
 mod patch_dat_tests {
     use super::*;
@@ -583,6 +618,35 @@ mod patch_dat_tests {
             parser.read_cstring(payload_off as usize, sjis.len() + 1).unwrap(),
             "樱花，萌放。"
         );
+    }
+
+    #[test]
+    fn decompress_zlib_hcb_pck_roundtrip_and_rejects_corrupt() {
+        let (gbk, _, _) = encoding_rs::GBK.encode("星辰恋曲的白色永恒测试");
+        let (hcb, _) = build_hcb_with_one_string(&gbk);
+        let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        enc.write_all(&hcb).unwrap();
+        let comp = enc.finish().unwrap();
+
+        let mut pck = Vec::with_capacity(8 + comp.len());
+        pck.extend_from_slice(&(hcb.len() as u32).to_le_bytes());
+        pck.extend_from_slice(&(comp.len() as u32).to_le_bytes());
+        pck.extend_from_slice(&comp);
+
+        assert_eq!(decompress_zlib_hcb_pck(&pck).unwrap(), hcb);
+
+        // Wrong uncompressed length rejected.
+        let mut bad_uncomp = pck.clone();
+        bad_uncomp[0..4].copy_from_slice(&((hcb.len() + 1) as u32).to_le_bytes());
+        assert!(decompress_zlib_hcb_pck(&bad_uncomp).is_none());
+
+        // Trailing bytes / mismatched comp_len rejected.
+        let mut trailing = pck.clone();
+        trailing.push(0);
+        assert!(decompress_zlib_hcb_pck(&trailing).is_none());
+
+        // Non-zlib payload rejected.
+        assert!(decompress_zlib_hcb_pck(b"not a pck container at all").is_none());
     }
 }
 
