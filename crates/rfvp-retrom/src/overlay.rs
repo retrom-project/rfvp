@@ -504,7 +504,7 @@ impl LegacyMenuBar {
     }
 
     fn rects() -> ((i32, i32, i32, i32), (i32, i32, i32, i32)) {
-        ((8, 8, 54, 22), (68, 8, 54, 22))
+        ((8, 8, 58, 24), (72, 8, 58, 24))
     }
 
     fn hit_test(x: i32, y: i32) -> Option<LegacyMenuButton> {
@@ -576,18 +576,18 @@ impl LegacyMenuBar {
             } else if self.hover == Some(btn) {
                 [60, 86, 138, 255]
             } else {
-                [30, 40, 64, 240]
+                [24, 34, 58, 255]
             };
             fill_rect(pixels, width, height, rect, bg);
-            stroke_rect(pixels, width, height, rect, [156, 182, 232, 255]);
+            stroke_rect(pixels, width, height, rect, [172, 196, 240, 255]);
             draw_text_centered(
                 &self.font,
                 pixels,
                 width,
                 height,
                 rect,
-                11.0,
-                [244, 247, 255, 255],
+                14.0,
+                [255, 255, 255, 255],
                 label,
             );
         }
