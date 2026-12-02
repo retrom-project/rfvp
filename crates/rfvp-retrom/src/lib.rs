@@ -165,11 +165,31 @@ impl RfvpSession {
 
         let storage = Arc::new(RemoteStorage::new(files, reader));
         let selected = select_script(&storage, text_encoding)?;
-        let nls = selected.nls;
-        let parser = Parser::from_bytes(selected.bytes, nls)?;
+        let script_nls = selected.nls;
+        let mut parser = Parser::from_bytes(selected.bytes, script_nls)?;
         let size = parser.get_screen_size();
 
-        let vfs = Vfs::from_dir(nls, storage.clone())?;
+        let explicit_sjis = matches!(
+            text_encoding.trim().to_ascii_lowercase().as_str(),
+            "cp932" | "sjis" | "shiftjis" | "shift_jis" | "shift-jis"
+        );
+        let overlay_nls = match text_encoding.trim().to_ascii_lowercase().as_str() {
+            "utf8" | "utf-8" => rfvp::script::parser::Nls::UTF8,
+            _ => rfvp::script::parser::Nls::GBK,
+        };
+        let mut save_nls = script_nls;
+        if !explicit_sjis {
+            if let Ok(patch_bytes) = storage.read("patch.dat") {
+                if let Ok(count) = parser.apply_string_patch_dat(&patch_bytes, overlay_nls) {
+                    if count > 0 {
+                        save_nls = overlay_nls;
+                    }
+                }
+            }
+        }
+
+        let mut vfs = Vfs::from_dir(script_nls, storage.clone())?;
+        vfs.set_patch_overlay_enabled(!explicit_sjis);
 
         let entry_point = parser.get_entry_point();
         let non_volatile = parser.get_non_volatile_global_count();
@@ -182,7 +202,7 @@ impl RfvpSession {
         let mut game_data = Box::new(GameData::default());
         game_data.set_audio_manager(audio_manager);
         game_data.set_vfs(vfs);
-        game_data.set_nls(nls);
+        game_data.set_nls(save_nls);
         game_data.set_can_fullscreen(false);
         game_data.set_window(EngineWindow::new(size, 1.0));
         game_data.motion_manager_mut().text_manager_mut().set_hidpi_enabled(false);
@@ -214,7 +234,7 @@ impl RfvpSession {
             .save_manager_mut()
             .set_storage(Some(save_storage));
         let _ = try_load_global_savedata_v1(&mut game_data);
-        let _ = game_data.save_manager_mut().refresh_all_savedata(nls);
+        let _ = game_data.save_manager_mut().refresh_all_savedata(save_nls);
 
         let builtin_exit_ui_enabled = parser
             .get_all_syscalls()

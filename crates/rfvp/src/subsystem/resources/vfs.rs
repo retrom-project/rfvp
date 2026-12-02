@@ -481,6 +481,10 @@ pub struct Vfs {
     loose_files: StableHashMap<String, Vec<u8>>,
     /// The game directory, for assets shipped as loose files.
     loose_dir: Option<LooseDir>,
+    /// When enabled and a valid `patch.bin` pack exists, entries in `patch.bin` override
+    /// matching entries from base `.bin` packs (`graph.bin`, `graph_vis.bin`, etc.),
+    /// while loose files still keep highest precedence.
+    patch_overlay_enabled: bool,
     pub nls: Nls,
 }
 
@@ -490,6 +494,7 @@ impl Default for Vfs {
             files: StableHashMap::default(),
             loose_files: StableHashMap::default(),
             loose_dir: None,
+            patch_overlay_enabled: true,
             nls: Nls::ShiftJIS,
         }
     }
@@ -501,6 +506,11 @@ impl Vfs {
             nls,
             ..Self::default()
         })
+    }
+
+    /// Enable or disable `patch.bin` cross-pack overlay precedence.
+    pub fn set_patch_overlay_enabled(&mut self, enabled: bool) {
+        self.patch_overlay_enabled = enabled;
     }
 
     /// Look for assets in the game directory too. A loose file wins over the same name in a pack,
@@ -591,6 +601,16 @@ impl Vfs {
         let (folder, inner) = key
             .split_once('/')
             .ok_or_else(|| anyhow!("file not found: {}", path))?;
+        if self.patch_overlay_enabled {
+            if let Some(patch) = self.files.get("patch") {
+                if let Ok(stream) = patch.open_stream_with_len(&key) {
+                    return Ok(stream);
+                }
+                if let Ok(stream) = patch.open_stream_with_len(inner) {
+                    return Ok(stream);
+                }
+            }
+        }
         let file = self
             .files
             .get(&folder.to_ascii_lowercase())
@@ -877,5 +897,25 @@ mod tests {
         vfs.set_loose_dir(Some(dir(&[("graph/x禁止", b"override")])));
         assert_eq!(vfs.read_file("graph/x嬛巭").unwrap(), b"override");
         assert_eq!(vfs.read_file("graph/x禁止").unwrap(), b"override");
+    }
+
+    #[test]
+    fn patch_bin_overrides_base_packs_below_loose_files_and_can_be_disabled() {
+        let mut vfs = Vfs::new(Nls::ShiftJIS).unwrap();
+        vfs.add_pack_bytes("graph", pack("title_logo1", b"jp_logo")).unwrap();
+        vfs.add_pack_bytes("graph_vis", pack("ETC_e000b", b"jp_cg")).unwrap();
+        vfs.add_pack_bytes("patch", pack("title_logo1", b"cn_logo")).unwrap();
+
+        assert_eq!(vfs.read_file("graph/title_logo1").unwrap(), b"cn_logo");
+        assert_eq!(vfs.read_file("graph_vis/ETC_e000b").unwrap(), b"jp_cg");
+
+        // Loose files still win over patch.bin.
+        vfs.set_loose_dir(Some(dir(&[("graph/title_logo1", b"loose_logo")])));
+        assert_eq!(vfs.read_file("graph/title_logo1").unwrap(), b"loose_logo");
+
+        // Disabling patch overlay restores base pack reads (when no loose file exists).
+        vfs.set_loose_dir(None);
+        vfs.set_patch_overlay_enabled(false);
+        assert_eq!(vfs.read_file("graph/title_logo1").unwrap(), b"jp_logo");
     }
 }
