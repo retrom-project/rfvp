@@ -109,6 +109,10 @@ impl MotionManager {
         &self.color_manager
     }
 
+    pub fn text_manager(&self) -> &TextManager {
+        &self.text_manager
+    }
+
     pub fn text_manager_mut(&mut self) -> &mut TextManager {
         &mut self.text_manager
     }

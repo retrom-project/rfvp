@@ -3399,6 +3399,10 @@ pub struct TextManager {
     device_render_scale: f32,
     render_scale: f32,
     hidpi_enabled: bool,
+    /// Optional render-time character substitution table (e.g. from UniversalInjectorFramework
+    /// `uif_config.json` `replace_chars` rules). Applied only to user-facing display text so
+    /// script variables, save payloads, and VFS resource paths keep their exact script bytes.
+    display_char_map: alloc::collections::BTreeMap<char, char>,
 }
 
 impl Default for TextManager {
@@ -3420,7 +3424,21 @@ impl TextManager {
             device_render_scale: 1.0,
             render_scale: 1.0,
             hidpi_enabled: true,
+            display_char_map: alloc::collections::BTreeMap::new(),
         }
+    }
+
+    pub fn set_display_char_map(&mut self, map: alloc::collections::BTreeMap<char, char>) {
+        self.display_char_map = map;
+    }
+
+    pub fn remap_display_text(&self, text: &str) -> String {
+        if self.display_char_map.is_empty() {
+            return text.to_string();
+        }
+        text.chars()
+            .map(|ch| *self.display_char_map.get(&ch).unwrap_or(&ch))
+            .collect()
     }
 
     pub fn set_render_scale(&mut self, render_scale: f32) {
@@ -3771,7 +3789,16 @@ impl TextManager {
     }
 
     pub fn set_text_content(&mut self, id: i32, content_text: &str) {
-        self.items[id as usize].parse_content_text(content_text);
+        if self.display_char_map.is_empty() {
+            self.items[id as usize].parse_content_text(content_text);
+        } else {
+            let mapped = self.remap_display_text(content_text);
+            self.items[id as usize].parse_content_text(&mapped);
+        }
+    }
+
+    pub fn text_content(&self, id: i32) -> &str {
+        &self.items[id as usize].content_text
     }
 
     pub fn set_text_special_unit_mode(&mut self, id: i32, func: u8) {
@@ -3799,7 +3826,12 @@ impl TextManager {
         self.items[id as usize].set_suspend(suspend);
     }
     pub fn set_text_suspend_chr(&mut self, id: i32, chrs: &str) {
-        self.items[id as usize].set_line_head_forbidden_chars(chrs);
+        if self.display_char_map.is_empty() {
+            self.items[id as usize].set_line_head_forbidden_chars(chrs);
+        } else {
+            let mapped = self.remap_display_text(chrs);
+            self.items[id as usize].set_line_head_forbidden_chars(&mapped);
+        }
     }
 
     pub fn get_text_suspend(&self, id: i32) -> bool {

@@ -43,7 +43,10 @@ use wasm_bindgen::prelude::*;
 use crate::audio::WebAudioBackend;
 use crate::overlay::{ExitConfirmModal, ExitOutcome, LegacySaveLoadModal};
 use crate::present::WebPresenter;
-use crate::vfs::{select_script, RemoteReader, RemoteStorage, SaveOverlayStorage, WasmRemoteReader};
+use crate::vfs::{
+    parse_uif_config, select_script, RemoteReader, RemoteStorage, SaveOverlayStorage,
+    WasmRemoteReader,
+};
 
 #[cfg(target_arch = "wasm32")]
 #[wasm_bindgen]
@@ -165,15 +168,32 @@ impl RfvpSession {
 
         let storage = Arc::new(RemoteStorage::new(files, reader));
         let selected = select_script(&storage, text_encoding)?;
-        let script_nls = selected.nls;
+        let normalized_enc = text_encoding.trim().to_ascii_lowercase();
+        let explicit_encoding = !matches!(normalized_enc.as_str(), "" | "auto");
+        let explicit_sjis = matches!(
+            normalized_enc.as_str(),
+            "cp932" | "sjis" | "shiftjis" | "shift_jis" | "shift-jis"
+        );
+        let uif_config = if !explicit_sjis {
+            storage
+                .read("uif_config.json")
+                .ok()
+                .and_then(|bytes| parse_uif_config(&bytes))
+        } else {
+            None
+        };
+        let script_nls = if !explicit_encoding {
+            uif_config
+                .as_ref()
+                .and_then(|cfg| cfg.codepage_nls)
+                .unwrap_or(selected.nls)
+        } else {
+            selected.nls
+        };
         let mut parser = Parser::from_bytes(selected.bytes, script_nls)?;
         let size = parser.get_screen_size();
 
-        let explicit_sjis = matches!(
-            text_encoding.trim().to_ascii_lowercase().as_str(),
-            "cp932" | "sjis" | "shiftjis" | "shift_jis" | "shift-jis"
-        );
-        let overlay_nls = match text_encoding.trim().to_ascii_lowercase().as_str() {
+        let overlay_nls = match normalized_enc.as_str() {
             "utf8" | "utf-8" => rfvp::script::parser::Nls::UTF8,
             _ => rfvp::script::parser::Nls::GBK,
         };
@@ -206,6 +226,12 @@ impl RfvpSession {
         game_data.set_can_fullscreen(false);
         game_data.set_window(EngineWindow::new(size, 1.0));
         game_data.motion_manager_mut().text_manager_mut().set_hidpi_enabled(false);
+        if let Some(cfg) = uif_config {
+            game_data
+                .motion_manager_mut()
+                .text_manager_mut()
+                .set_display_char_map(cfg.replace_chars);
+        }
         game_data.fontface_manager_mut().set_default_font(default_font.clone());
         // Only eagerly load small bundled game fonts (<= 4 MiB) so cold ON_DEMAND launch
         // does not transfer 20+ MiB CJK desktop fonts already covered by the verified OFL font.
@@ -1186,5 +1212,36 @@ mod tests {
         let gbk_sel = select_script(&storage, "gbk").unwrap();
         assert_eq!(gbk_sel.path, "script_cn.pck");
         assert_eq!(gbk_sel.nls, Nls::GBK);
+    }
+
+    #[test]
+    fn parses_uif_config_replace_chars_and_remaps_display_text_only() {
+        let json = br#"{
+            "locale_emulator": { "enable": true, "codepage": 932 },
+            "text_processor": {
+                "enable": true,
+                "rules": [
+                    {
+                        "type": "replace_chars",
+                        "source_chars": "\u9019\u8aac\u70ba\u51dc\u5011",
+                        "target_chars": "\u8fd9\u8bf4\u4e3a\u4f60\u4eec",
+                        "apis": ["DrawTextA"]
+                    }
+                ]
+            }
+        }"#;
+        let cfg = parse_uif_config(json).expect("valid uif_config.json");
+        assert_eq!(cfg.codepage_nls, Some(Nls::ShiftJIS));
+        assert_eq!(cfg.replace_chars.len(), 5);
+
+        let mut tm = rfvp::subsystem::resources::text_manager::TextManager::new();
+        tm.set_display_char_map(cfg.replace_chars);
+        assert_eq!(tm.remap_display_text("這説為凜們测试"), "这说为你们测试");
+        tm.set_text_content(0, "這説為凜們");
+        assert_eq!(tm.text_content(0), "这说为你们");
+
+        // Disabled text_processor or mismatched source/target lengths are rejected.
+        assert!(parse_uif_config(br#"{"text_processor":{"enable":false,"rules":[{"type":"replace_chars","source_chars":"a","target_chars":"b"}]}}"#).is_none());
+        assert!(parse_uif_config(br#"{"text_processor":{"enable":true,"rules":[{"type":"replace_chars","source_chars":"ab","target_chars":"c"}]}}"#).is_none());
     }
 }

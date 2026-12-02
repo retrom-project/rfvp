@@ -565,6 +565,82 @@ pub fn normalize_key(path: &str) -> String {
     normalize_display_path(path).to_ascii_lowercase()
 }
 
+/// Parsed UniversalInjectorFramework (`uif_config.json`) display text substitution rules
+/// and declared script codepage.
+#[derive(Debug, Default, Clone)]
+pub struct UifTextConfig {
+    pub codepage_nls: Option<Nls>,
+    pub replace_chars: BTreeMap<char, char>,
+}
+
+/// Structurally parse standard UniversalInjectorFramework `uif_config.json`:
+/// - `locale_emulator` (`enable != false`, `codepage`: `932` -> ShiftJIS, `936` -> GBK, `65001` -> UTF8)
+/// - `text_processor` (`enable != false`, `rules` with `type == "replace_chars"`,
+///   `source_chars` & `target_chars` of equal non-zero Unicode char count)
+pub fn parse_uif_config(bytes: &[u8]) -> Option<UifTextConfig> {
+    if bytes.is_empty() || bytes.len() > 8 * 1024 * 1024 {
+        return None;
+    }
+    let root: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+    let obj = root.as_object()?;
+
+    let mut cfg = UifTextConfig::default();
+
+    if let Some(le) = obj.get("locale_emulator").and_then(|v| v.as_object()) {
+        let enabled = le.get("enable").and_then(|v| v.as_bool()).unwrap_or(true);
+        if enabled {
+            if let Some(cp) = le.get("codepage").and_then(|v| v.as_u64()) {
+                cfg.codepage_nls = match cp {
+                    932 => Some(Nls::ShiftJIS),
+                    936 | 54936 => Some(Nls::GBK),
+                    65001 => Some(Nls::UTF8),
+                    _ => None,
+                };
+            }
+        }
+    }
+
+    if let Some(tp) = obj.get("text_processor").and_then(|v| v.as_object()) {
+        let enabled = tp.get("enable").and_then(|v| v.as_bool()).unwrap_or(true);
+        if enabled {
+            if let Some(rules) = tp.get("rules").and_then(|v| v.as_array()) {
+                for rule in rules {
+                    let Some(ro) = rule.as_object() else {
+                        continue;
+                    };
+                    if ro.get("enable").and_then(|v| v.as_bool()) == Some(false) {
+                        continue;
+                    }
+                    if ro.get("type").and_then(|v| v.as_str()) != Some("replace_chars") {
+                        continue;
+                    }
+                    let (Some(src), Some(dst)) = (
+                        ro.get("source_chars").and_then(|v| v.as_str()),
+                        ro.get("target_chars").and_then(|v| v.as_str()),
+                    ) else {
+                        continue;
+                    };
+                    let src_chars: Vec<char> = src.chars().collect();
+                    let dst_chars: Vec<char> = dst.chars().collect();
+                    if src_chars.is_empty() || src_chars.len() != dst_chars.len() {
+                        continue;
+                    }
+                    for (s, d) in src_chars.into_iter().zip(dst_chars.into_iter()) {
+                        if (s as u32) >= 0x20 && s != d {
+                            cfg.replace_chars.insert(s, d);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if cfg.replace_chars.is_empty() {
+        return None;
+    }
+    Some(cfg)
+}
+
 /// Selected FVP script + resolved NLS encoding.
 pub struct SelectedScript {
     pub path: String,

@@ -272,8 +272,7 @@ impl LegacySaveLoadModal {
     fn commit(&mut self, gd: &mut GameData) {
         let slot = self.current_slot();
         if self.is_save {
-            gd.save_manager_mut().set_current_save_slot(slot);
-            gd.save_manager_mut().set_savedata_requested(true);
+            gd.save_manager_mut().request_direct_save_write(slot);
         } else if gd.save_manager().test_save_slot(slot) {
             gd.save_manager_mut().request_load(slot);
         } else {
@@ -432,7 +431,12 @@ impl LegacySaveLoadModal {
                 } else {
                     title
                 };
-                format!("Slot {:03}  {}", slot + 1, if text.is_empty() { "Saved" } else { &text })
+                let display = gd.motion_manager().text_manager().remap_display_text(&text);
+                format!(
+                    "Slot {:03}  {}",
+                    slot + 1,
+                    if display.is_empty() { "Saved" } else { &display }
+                )
             } else {
                 format!("Slot {:03}  --- Empty ---", slot + 1)
             };
