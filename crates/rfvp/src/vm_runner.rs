@@ -124,6 +124,7 @@ impl VmRunner {
                                 // `Q.SAVE` or `SAVE` before advancing a line saves this restored
                                 // scene instead of stale pre-load state (e.g. Title Screen).
                                 game.save_manager.set_local_savedata(bytes);
+                                crate::subsystem::components::syscalls::legacy::on_legacy_state_loaded();
                             }
                         }
                         Ok(None) => {

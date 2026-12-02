@@ -425,6 +425,21 @@ impl LegacySaveLoadModal {
             fill_rect(pixels, width, height, rect, bg);
             stroke_rect(pixels, width, height, rect, [180, 188, 204, 255]);
             let label = if gd.save_manager().test_save_slot(slot) {
+                let year = gd.save_manager().get_year(slot);
+                let month = gd.save_manager().get_month(slot);
+                let day = gd.save_manager().get_day(slot);
+                let hour = gd.save_manager().get_hour(slot);
+                let minute = gd.save_manager().get_minute(slot);
+                let stamp = if (2000..=9999).contains(&year)
+                    && (1..=12).contains(&month)
+                    && (1..=31).contains(&day)
+                    && hour <= 23
+                    && minute <= 59
+                {
+                    format!("{:04}/{:02}/{:02} {:02}:{:02}  ", year, month, day, hour, minute)
+                } else {
+                    String::new()
+                };
                 let title = gd.save_manager().get_save_scene_title(slot);
                 let text = if title.is_empty() {
                     gd.save_manager().get_save_title(slot)
@@ -433,8 +448,9 @@ impl LegacySaveLoadModal {
                 };
                 let display = gd.motion_manager().text_manager().remap_display_text(&text);
                 format!(
-                    "Slot {:03}  {}",
+                    "Slot {:03}  {}{}",
                     slot + 1,
+                    stamp,
                     if display.is_empty() { "Saved" } else { &display }
                 )
             } else {
@@ -459,6 +475,121 @@ impl LegacySaveLoadModal {
             fill_rect(pixels, width, height, rect, [246, 248, 252, 255]);
             stroke_rect(pixels, width, height, rect, [32, 36, 48, 255]);
             draw_text_centered(&self.font, pixels, width, height, rect, 12.0, [18, 22, 30, 255], label);
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LegacyMenuButton {
+    Save,
+    Load,
+}
+
+/// Compact self-drawn top-left `[SAVE] [LOAD]` bar rendered ONLY for early FVP titles that
+/// call `SaveLoadMenu(TRUE)` to unlock the engine's native menu bar rather than drawing their
+/// own script-driven save/load screens.
+pub struct LegacyMenuBar {
+    hover: Option<LegacyMenuButton>,
+    pressed: Option<LegacyMenuButton>,
+    font: Font,
+}
+
+impl LegacyMenuBar {
+    pub fn new(font: Font) -> Self {
+        Self {
+            hover: None,
+            pressed: None,
+            font,
+        }
+    }
+
+    fn rects() -> ((i32, i32, i32, i32), (i32, i32, i32, i32)) {
+        ((8, 8, 54, 22), (68, 8, 54, 22))
+    }
+
+    fn hit_test(x: i32, y: i32) -> Option<LegacyMenuButton> {
+        let (save_r, load_r) = Self::rects();
+        if inside(x, y, save_r) {
+            Some(LegacyMenuButton::Save)
+        } else if inside(x, y, load_r) {
+            Some(LegacyMenuButton::Load)
+        } else {
+            None
+        }
+    }
+
+    pub fn clear_state(&mut self) {
+        self.hover = None;
+        self.pressed = None;
+    }
+
+    pub fn handle_cursor(&mut self, x: i32, y: i32, visible: bool) {
+        if !visible {
+            self.hover = None;
+            return;
+        }
+        self.hover = Self::hit_test(x, y);
+    }
+
+    pub fn handle_pointer(
+        &mut self,
+        button: i32,
+        pressed: bool,
+        x: i32,
+        y: i32,
+        visible: bool,
+    ) -> (bool, Option<LegacySaveLoadRequest>) {
+        if !visible {
+            self.clear_state();
+            return (false, None);
+        }
+        if button != 0 {
+            return (false, None);
+        }
+        let hit = Self::hit_test(x, y);
+        self.hover = hit;
+        if pressed {
+            if let Some(btn) = hit {
+                self.pressed = Some(btn);
+                return (true, None);
+            }
+            return (false, None);
+        }
+        if let Some(prev) = self.pressed.take() {
+            let req = (hit == Some(prev)).then_some(match prev {
+                LegacyMenuButton::Save => LegacySaveLoadRequest::SaveFile,
+                LegacyMenuButton::Load => LegacySaveLoadRequest::LoadFile,
+            });
+            return (true, req);
+        }
+        (false, None)
+    }
+
+    pub fn composite_rgba(&self, pixels: &mut [u8], width: u32, height: u32) {
+        let (save_r, load_r) = Self::rects();
+        for (btn, rect, label) in [
+            (LegacyMenuButton::Save, save_r, "SAVE"),
+            (LegacyMenuButton::Load, load_r, "LOAD"),
+        ] {
+            let bg = if self.pressed == Some(btn) {
+                [88, 124, 196, 255]
+            } else if self.hover == Some(btn) {
+                [60, 86, 138, 255]
+            } else {
+                [30, 40, 64, 240]
+            };
+            fill_rect(pixels, width, height, rect, bg);
+            stroke_rect(pixels, width, height, rect, [156, 182, 232, 255]);
+            draw_text_centered(
+                &self.font,
+                pixels,
+                width,
+                height,
+                rect,
+                11.0,
+                [244, 247, 255, 255],
+                label,
+            );
         }
     }
 }

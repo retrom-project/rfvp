@@ -26,7 +26,8 @@ use rfvp::script::global::GLOBAL;
 use rfvp::script::parser::Parser;
 use rfvp::subsystem::anzu_scene::AnzuScene;
 use rfvp::subsystem::components::syscalls::legacy::{
-    legacy_save_load_menu_visible, take_pending_save_load_request,
+    legacy_save_load_menu_enabled, legacy_save_load_menu_visible, reset_legacy_ui_state,
+    take_pending_save_load_request,
 };
 use rfvp::subsystem::components::syscalls::utils::take_pending_exit_dialog_request;
 use rfvp::subsystem::global_savedata::{save_global_savedata_v1, try_load_global_savedata_v1};
@@ -41,7 +42,7 @@ use rfvp::vm_runner::VmRunner;
 use wasm_bindgen::prelude::*;
 
 use crate::audio::WebAudioBackend;
-use crate::overlay::{ExitConfirmModal, ExitOutcome, LegacySaveLoadModal};
+use crate::overlay::{ExitConfirmModal, ExitOutcome, LegacyMenuBar, LegacySaveLoadModal};
 use crate::present::WebPresenter;
 use crate::vfs::{
     parse_uif_config, select_script, RemoteReader, RemoteStorage, SaveOverlayStorage,
@@ -130,6 +131,7 @@ pub struct RfvpSession {
     presenter: WebPresenter,
     exit_modal: ExitConfirmModal,
     legacy_modal: LegacySaveLoadModal,
+    legacy_bar: LegacyMenuBar,
     builtin_exit_ui_enabled: bool,
     last_now_ms: Option<f64>,
     paused: bool,
@@ -165,6 +167,7 @@ impl RfvpSession {
     ) -> Result<Self> {
         let default_font = Font::from_vec(font_bytes)
             .map_err(|e| anyhow::anyhow!("invalid default font bytes: {e}"))?;
+        reset_legacy_ui_state();
 
         let storage = Arc::new(RemoteStorage::new(files, reader));
         let selected = select_script(&storage, text_encoding)?;
@@ -286,7 +289,8 @@ impl RfvpSession {
             audio,
             presenter,
             exit_modal: ExitConfirmModal::new(default_font.clone()),
-            legacy_modal: LegacySaveLoadModal::new(default_font),
+            legacy_modal: LegacySaveLoadModal::new(default_font.clone()),
+            legacy_bar: LegacyMenuBar::new(default_font),
             builtin_exit_ui_enabled,
             last_now_ms: None,
             paused: false,
@@ -363,6 +367,13 @@ impl RfvpSession {
         }
     }
 
+    fn legacy_bar_visible(&self) -> bool {
+        legacy_save_load_menu_enabled()
+            && !self.exit_modal.is_active()
+            && !self.legacy_modal.is_active()
+            && !self.game_data.video_manager().is_modal_active()
+    }
+
     pub fn set_cursor(&mut self, x: i32, y: i32, inside: bool) {
         let w = self.width().max(1) as i32;
         let h = self.height().max(1) as i32;
@@ -376,11 +387,14 @@ impl RfvpSession {
         if self.legacy_modal.handle_cursor(cx, cy, (self.width(), self.height())) {
             return;
         }
+        let bar_visible = self.legacy_bar_visible();
+        self.legacy_bar.handle_cursor(cx, cy, bar_visible);
         self.game_data.inputs_manager_mut().notify_mouse_move(cx, cy);
         self.game_data.inputs_manager_mut().set_mouse_in(inside);
     }
 
     pub fn set_cursor_leave(&mut self) {
+        self.legacy_bar.clear_state();
         self.game_data.inputs_manager_mut().set_mouse_in(false);
     }
 
@@ -400,6 +414,17 @@ impl RfvpSession {
             size,
             &mut self.game_data,
         ) {
+            return;
+        }
+        let bar_visible = self.legacy_bar_visible();
+        let (consumed, req) =
+            self.legacy_bar
+                .handle_pointer(button, pressed, self.cursor_x, self.cursor_y, bar_visible);
+        if let Some(req) = req {
+            self.legacy_modal.open(req, &mut self.game_data);
+            return;
+        }
+        if consumed {
             return;
         }
         let (slot, code) = match button {
@@ -452,6 +477,7 @@ impl RfvpSession {
     }
 
     pub fn release_all_inputs(&mut self) {
+        self.legacy_bar.clear_state();
         let keys: Vec<FvpKeyCode> = self.pressed_keys.drain(..).collect();
         for key in keys {
             self.game_data.inputs_manager_mut().notify_keycode_up(key);
@@ -554,8 +580,14 @@ impl RfvpSession {
     }
 
     pub fn prepare_screenshot(&mut self) {
-        self.presenter
-            .prepare_screenshot(&self.game_data, &self.exit_modal, &self.legacy_modal);
+        let bar_visible = self.legacy_bar_visible();
+        self.presenter.prepare_screenshot(
+            &self.game_data,
+            &self.exit_modal,
+            &self.legacy_modal,
+            &self.legacy_bar,
+            bar_visible,
+        );
     }
 
     /// Advance one frame. Returns `1` when the game exited cleanly, `0` otherwise.
@@ -646,9 +678,15 @@ impl RfvpSession {
         // capturing the scene frame shown before the save menu overlay appears).
         self.process_pending_saves();
 
-        // Render scene + any active in-canvas modal overlay.
-        self.presenter
-            .render_frame(&self.game_data, &self.exit_modal, &self.legacy_modal);
+        // Render scene + any active in-canvas modal overlay / legacy menu bar.
+        let bar_visible = self.legacy_bar_visible();
+        self.presenter.render_frame(
+            &self.game_data,
+            &self.exit_modal,
+            &self.legacy_modal,
+            &self.legacy_bar,
+            bar_visible,
+        );
 
         if (self.game_data.get_lock_scripter() && self.game_data.get_main_thread_exited())
             || self.exited
@@ -1132,21 +1170,45 @@ mod tests {
         let qthumb = SaveItem::read_thumb_texture_from_mem(&qbytes, 4, 4).unwrap();
         assert_eq!(qthumb, scene_a_thumb);
 
-        // 5. Verify legacy `SaveQuick(0)` ALWAYS forces fresh capture instead of reusing cached local_saved.
+        // 5. Verify legacy `SaveQuick(0)` ALWAYS forces fresh capture into disjoint slot 900
+        //    without reusing cached local_saved or clobbering standard SaveFile slot 0.
         gd.save_manager_mut().set_current_title("Legacy Fresh".to_string());
         gd.save_manager_mut().set_current_script_content("Legacy Live Line".to_string());
         save_quick(&mut gd, &Variant::Int(0)).unwrap();
         assert!(!gd.save_manager_mut().try_commit_local_savedata(Nls::UTF8).unwrap());
-        assert_eq!(gd.save_manager().pending_save_capture(), Some((0, 4, 4)));
+        assert_eq!(gd.save_manager().pending_save_capture(), Some((900, 4, 4)));
         let live_green: Vec<u8> = [20u8, 220, 40, 255].repeat(16);
         gd.save_manager_mut()
             .finalize_save_write(Nls::UTF8, 4, 4, &live_green, Some(&state_a))
             .unwrap();
         gd.save_manager_mut().consume_save_write_result();
-        let legacy_bytes = overlay.read("save/rfvp_s000.bin").unwrap();
+        let legacy_bytes = overlay.read("save/rfvp_s900.bin").unwrap();
         let legacy_item = SaveItem::load_from_mem(&legacy_bytes, Nls::UTF8).unwrap();
         assert_eq!(legacy_item.title, "Legacy Fresh");
         assert_eq!(SaveItem::read_thumb_texture_from_mem(&legacy_bytes, 4, 4).unwrap(), live_green);
+        // Standard slot 0 still preserves Scene A!
+        let std0_bytes = overlay.read("save/rfvp_s000.bin").unwrap();
+        let std0_item = SaveItem::load_from_mem(&std0_bytes, Nls::UTF8).unwrap();
+        assert_eq!(std0_item.title, "Scene A Title");
+
+        // 6. Verify legacy `SaveLoadMenu(flag)` state tracking and post-load re-enable.
+        use rfvp::subsystem::components::syscalls::legacy::{
+            legacy_save_load_menu_enabled, on_legacy_state_loaded, reset_legacy_ui_state,
+            save_load_menu,
+        };
+        reset_legacy_ui_state();
+        assert!(!legacy_save_load_menu_enabled());
+        // Modern titles that never call SaveLoadMenu stay disabled even after load.
+        on_legacy_state_loaded();
+        assert!(!legacy_save_load_menu_enabled());
+        // Legacy titles enable via SaveLoadMenu(TRUE), hide via SaveLoadMenu(NIL), and restore on load.
+        save_load_menu(&mut gd, &Variant::True).unwrap();
+        assert!(legacy_save_load_menu_enabled());
+        save_load_menu(&mut gd, &Variant::Nil).unwrap();
+        assert!(!legacy_save_load_menu_enabled());
+        on_legacy_state_loaded();
+        assert!(legacy_save_load_menu_enabled());
+        reset_legacy_ui_state();
     }
 
     #[test]

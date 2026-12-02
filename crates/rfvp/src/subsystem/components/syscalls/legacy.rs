@@ -104,12 +104,19 @@ pub enum LegacySaveLoadRequest {
     SaveTitle,
 }
 
+/// Dedicated disjoint `SaveManager` slot base for legacy `SaveQuick`/`LoadQuick`/`QuickCopy`/`QuickState`
+/// (`0..4` -> `900..=903`), preventing quick saves and undo/redo buffers from colliding with standard
+/// `SaveFile`/`LoadFile` user slots (`0..199`).
+pub const LEGACY_QUICK_SLOT_BASE: u32 = 900;
+
 #[derive(Clone, Debug, Default)]
 struct LegacyUiState {
     save_name_left: Option<String>,
     save_name_right: Option<String>,
     pending_save_load_request: Option<LegacySaveLoadRequest>,
     save_load_menu_visible: bool,
+    save_load_menu_enabled: bool,
+    save_load_menu_seen: bool,
 }
 
 fn normalize_prefix(prefix: &str) -> String {
@@ -148,6 +155,21 @@ pub fn legacy_save_load_menu_visible() -> bool {
 pub fn set_legacy_save_load_menu_visible(visible: bool) {
     let mut state = LEGACY_UI_STATE.lock().unwrap();
     state.save_load_menu_visible = visible;
+}
+
+pub fn legacy_save_load_menu_enabled() -> bool {
+    LEGACY_UI_STATE.lock().unwrap().save_load_menu_enabled
+}
+
+pub fn reset_legacy_ui_state() {
+    *LEGACY_UI_STATE.lock().unwrap() = LegacyUiState::default();
+}
+
+pub fn on_legacy_state_loaded() {
+    let mut state = LEGACY_UI_STATE.lock().unwrap();
+    if state.save_load_menu_seen {
+        state.save_load_menu_enabled = true;
+    }
 }
 
 fn variant_truthy(arg: &Variant) -> bool {
@@ -192,10 +214,10 @@ fn sanitize_config_sound_value(arg: Option<&Variant>) -> i32 {
     }
 }
 
-fn get_quick_slot(arg: &Variant) -> Option<i32> {
+fn get_quick_slot(arg: &Variant) -> Option<u32> {
     match arg {
-        Variant::Int(v) if (0..4).contains(v) => Some(*v),
-        Variant::Nil => Some(0),
+        Variant::Int(v) if (0..4).contains(v) => Some(LEGACY_QUICK_SLOT_BASE + *v as u32),
+        Variant::Nil => Some(LEGACY_QUICK_SLOT_BASE),
         _ => None,
     }
 }
@@ -461,13 +483,15 @@ pub fn quick_copy(game_data: &mut GameData, src: &Variant, dst: &Variant) -> Res
     if !(0..4).contains(&src) || !(0..4).contains(&dst) || src == dst {
         return Ok(Variant::Nil);
     }
+    let src_slot = LEGACY_QUICK_SLOT_BASE + src as u32;
+    let dst_slot = LEGACY_QUICK_SLOT_BASE + dst as u32;
     let nls = game_data.get_nls();
     if game_data
         .save_manager
-        .load_savedata(src as u32, nls)
+        .load_savedata(src_slot, nls)
         .is_ok()
     {
-        let _ = game_data.save_manager.copy_savedata(src as u32, dst as u32);
+        let _ = game_data.save_manager.copy_savedata(src_slot, dst_slot);
     }
     Ok(Variant::Nil)
 }
@@ -476,7 +500,7 @@ pub fn quick_state(game_data: &mut GameData, slot: &Variant) -> Result<Variant> 
     let Some(slot) = get_quick_slot(slot) else {
         return Ok(Variant::Nil);
     };
-    if game_data.save_manager.test_save_slot(slot as u32) {
+    if game_data.save_manager.test_save_slot(slot) {
         Ok(Variant::True)
     } else {
         Ok(Variant::Nil)
@@ -487,7 +511,7 @@ pub fn load_quick(game_data: &mut GameData, slot: &Variant) -> Result<Variant> {
     let Some(slot) = get_quick_slot(slot) else {
         return Ok(Variant::Nil);
     };
-    load(game_data, &Variant::Int(slot))
+    load(game_data, &Variant::Int(slot as i32))
 }
 
 pub fn save_quick(game_data: &mut GameData, slot: &Variant) -> Result<Variant> {
@@ -496,14 +520,18 @@ pub fn save_quick(game_data: &mut GameData, slot: &Variant) -> Result<Variant> {
     };
     // Legacy SaveQuick saves live state directly without a prior SaveCreate(3, nil);
     // always force a fresh capture so stale cached `local_saved` is never written.
-    game_data.save_manager.request_direct_save_write(slot as u32);
+    game_data.save_manager.request_direct_save_write(slot);
     game_data.thread_wrapper.should_break();
     Ok(Variant::Nil)
 }
 
-/// SaveLoadMenu only toggled the old native menu shell around the title flow.
-/// It must not open the file-slot save/load UI in rfvp.
-pub fn save_load_menu(_game_data: &mut GameData, _flag: &Variant) -> Result<Variant> {
+/// `SaveLoadMenu(flag)` toggles whether the engine's native Save/Load menu shell is enabled
+/// (enabled during gameplay in early FVP titles that do not draw their own save/load screens,
+/// disabled on title/gallery/movie screens). It never opens the modal directly.
+pub fn save_load_menu(_game_data: &mut GameData, flag: &Variant) -> Result<Variant> {
+    let mut state = LEGACY_UI_STATE.lock().unwrap();
+    state.save_load_menu_seen = true;
+    state.save_load_menu_enabled = variant_truthy(flag);
     Ok(Variant::Nil)
 }
 

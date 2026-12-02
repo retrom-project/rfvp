@@ -19,7 +19,7 @@ use rfvp::subsystem::resources::motion_manager::DissolveType;
 use rfvp::subsystem::resources::motion_manager::MotionManager;
 use rfvp::subsystem::world::GameData;
 
-use crate::overlay::{ExitConfirmModal, LegacySaveLoadModal};
+use crate::overlay::{ExitConfirmModal, LegacyMenuBar, LegacySaveLoadModal};
 
 #[cfg(target_arch = "wasm32")]
 use wasm_bindgen::{JsCast, JsValue};
@@ -601,10 +601,18 @@ impl WebPresenter {
         gd: &GameData,
         exit_modal: &ExitConfirmModal,
         legacy_modal: &LegacySaveLoadModal,
+        legacy_bar: &LegacyMenuBar,
+        legacy_bar_visible: bool,
     ) {
         if self.uses_gpu() {
             let _ = self.soft.render_motion(gd.motion_manager());
-            self.copy_soft_with_overlays(gd, exit_modal, legacy_modal);
+            self.copy_soft_with_overlays(
+                gd,
+                exit_modal,
+                legacy_modal,
+                legacy_bar,
+                legacy_bar_visible,
+            );
             self.has_overlay = true;
         }
     }
@@ -614,6 +622,8 @@ impl WebPresenter {
         gd: &GameData,
         exit_modal: &ExitConfirmModal,
         legacy_modal: &LegacySaveLoadModal,
+        legacy_bar: &LegacyMenuBar,
+        legacy_bar_visible: bool,
     ) {
         let src = self.soft.pixels_rgba8();
         if self.present_buf.len() != src.len() {
@@ -621,6 +631,9 @@ impl WebPresenter {
         }
         self.present_buf.copy_from_slice(src);
         let (w, h) = self.size;
+        if legacy_bar_visible {
+            legacy_bar.composite_rgba(&mut self.present_buf, w, h);
+        }
         if legacy_modal.is_active() {
             legacy_modal.composite_rgba(&mut self.present_buf, w, h, gd);
         }
@@ -634,8 +647,11 @@ impl WebPresenter {
         gd: &GameData,
         exit_modal: &ExitConfirmModal,
         legacy_modal: &LegacySaveLoadModal,
+        legacy_bar: &LegacyMenuBar,
+        legacy_bar_visible: bool,
     ) {
-        let need_overlay = exit_modal.is_active() || legacy_modal.is_active();
+        let need_overlay =
+            exit_modal.is_active() || legacy_modal.is_active() || legacy_bar_visible;
         #[cfg(target_arch = "wasm32")]
         if let Some(gpu) = self.gpu.as_mut() {
             self.has_overlay = need_overlay;
@@ -646,6 +662,9 @@ impl WebPresenter {
                 }
                 self.present_buf.fill(0);
                 let (w, h) = self.size;
+                if legacy_bar_visible {
+                    legacy_bar.composite_rgba(&mut self.present_buf, w, h);
+                }
                 if legacy_modal.is_active() {
                     legacy_modal.composite_rgba(&mut self.present_buf, w, h, gd);
                 }
@@ -663,7 +682,13 @@ impl WebPresenter {
         let _ = self.soft.render_motion(gd.motion_manager());
         self.has_overlay = need_overlay;
         if need_overlay {
-            self.copy_soft_with_overlays(gd, exit_modal, legacy_modal);
+            self.copy_soft_with_overlays(
+                gd,
+                exit_modal,
+                legacy_modal,
+                legacy_bar,
+                legacy_bar_visible,
+            );
         }
         self.frame_seq = self.frame_seq.wrapping_add(1);
     }
