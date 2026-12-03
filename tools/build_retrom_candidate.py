@@ -65,6 +65,8 @@ def sources() -> list[str]:
 def build_input(name: str) -> bool:
     if name.startswith(EXCLUDED_PREFIXES):
         return False
+    if "__pycache__/" in name or name.endswith(".pyc"):
+        return False
     if name.lower().endswith((".ttf", ".otf", ".ttc")):
         return False
     return (
@@ -89,8 +91,10 @@ def build_input(name: str) -> bool:
         )
         or name
         in {
+            ".cargo/config.toml",
             "Cargo.toml",
             "Cargo.lock",
+            "rust-toolchain.toml",
             "LICENSE",
             "LICENSE-MPL-2.0",
             "THIRD-PARTY-NOTICES.md",
@@ -151,8 +155,17 @@ def fetch_verified(url: str, path: Path, expected: str):
         if existing is not None:
             shutil.copyfile(existing, path)
         else:
-            with urllib.request.urlopen(url, timeout=60) as response:
-                path.write_bytes(response.read())
+            last_err = None
+            for _ in range(3):
+                try:
+                    with urllib.request.urlopen(url, timeout=60) as response:
+                        path.write_bytes(response.read())
+                    last_err = None
+                    break
+                except Exception as err:
+                    last_err = err
+            if last_err is not None:
+                raise last_err
     if digest(path) != expected:
         raise ValueError("RFVP_BUILD_INPUT_HASH_MISMATCH:" + path.name)
 

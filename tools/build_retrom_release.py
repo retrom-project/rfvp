@@ -70,8 +70,10 @@ def verify(output: Path) -> None:
         if identity["commit"] != metadata["commit"] or rows_digest != metadata["sourceTreeSha256"]:
             raise ValueError("RFVP_SOURCE_IDENTITY_MISMATCH")
         for required in (
+            ".cargo/config.toml",
             "Cargo.lock",
             "Cargo.toml",
+            "rust-toolchain.toml",
             "RETROM.md",
             "retrom-fork.json",
             "LICENSE-MPL-2.0",
@@ -135,7 +137,7 @@ def main() -> None:
         "build": {
             "rust": "1.91.0",
             "wasmBindgen": "0.2.130",
-            "node": "24.15.0",
+            "node": "24.22.1",
             "esbuild": "0.25.12",
         },
     }

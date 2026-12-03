@@ -41,4 +41,6 @@ platform/wasm/pkg/*
 *.efi
 build/
 platform/retrom/node_modules/
+__pycache__/
+*.pyc
 
