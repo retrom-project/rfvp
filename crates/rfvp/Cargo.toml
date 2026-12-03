@@ -283,6 +283,26 @@ uefi-zlib = ["dep:miniz_oxide"]
 # WebAssembly build entry. Use this with `--no-default-features --features wasm`.
 wasm = ["gpu-render", "image-formats", "native-video", "audio", "dep:web-time", "dep:wasm-bindgen", "dep:wasm-bindgen-futures", "dep:js-sys", "dep:console_error_panic_hook", "dep:getrandom", "dep:getrandom_v02", "dep:web-sys", "dep:cpal"]
 
+# Host-injected default font instead of embedding proprietary Windows TTFs.
+external-font = []
+
+# Retrom browser Worker core: excludes winit/egui/cpal/kira and embedded proprietary fonts;
+# supports both wgpu WebGL2 (OffscreenCanvas) and fast CPU software rendering.
+retrom-web = [
+    "runtime-core-deps",
+    "soft-render-core",
+    "image-formats",
+    "native-video",
+    "no-audio",
+    "external-font",
+    "random",
+    "zlib-flate2",
+    "dep:wgpu",
+    "dep:web-time",
+    "dep:getrandom",
+    "dep:getrandom_v02",
+]
+
 # Native WMV/MPEG movie backends with full audio support. Not used for UEFI.
 native-video = [
     "runtime-core-deps",

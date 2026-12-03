@@ -69,6 +69,19 @@ impl<F: RfvpFile + ?Sized> RfvpFile for Box<F> {
     }
 }
 
+/// Classification of a storage write so hosts can distinguish explicit player-initiated save
+/// points from global/metadata writes and ephemeral engine-internal scratch snapshots.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RfvpWriteKind {
+    /// Explicit player-initiated save slot commit (Standard Save or Quick Save).
+    UserSave,
+    /// Persistent non-save-point state (global flags/settings or copied persisted slot).
+    GlobalOrMetadata,
+    /// Ephemeral engine-internal / automatic snapshot (boot/title reset, undo ring, auto-save,
+    /// exit continue snapshot) kept in-session without triggering host save sync/screenshots.
+    Ephemeral,
+}
+
 /// Whole-file storage for the player's own data (saves), shared with the game state.
 ///
 /// Paths are relative to the game's directory, with `/` separators (`save/rfvp_s000.bin`);
@@ -86,6 +99,15 @@ pub trait RfvpStorage: Send + Sync {
     }
 
     fn write(&self, path: &str, bytes: &[u8]) -> RfvpResult<()>;
+
+    fn write_with_kind(&self, path: &str, bytes: &[u8], _kind: RfvpWriteKind) -> RfvpResult<()> {
+        self.write(path, bytes)
+    }
+
+    /// True when `path` is currently held only as an ephemeral session scratch entry.
+    fn is_ephemeral(&self, _path: &str) -> bool {
+        false
+    }
 
     fn exists(&self, path: &str) -> bool;
 
@@ -208,6 +230,14 @@ impl RfvpStorage for SubdirStorage {
 
     fn write(&self, path: &str, bytes: &[u8]) -> RfvpResult<()> {
         self.inner.write(&self.path(path), bytes)
+    }
+
+    fn write_with_kind(&self, path: &str, bytes: &[u8], kind: RfvpWriteKind) -> RfvpResult<()> {
+        self.inner.write_with_kind(&self.path(path), bytes, kind)
+    }
+
+    fn is_ephemeral(&self, path: &str) -> bool {
+        self.inner.is_ephemeral(&self.path(path))
     }
 
     fn exists(&self, path: &str) -> bool {

@@ -449,6 +449,80 @@ impl GameData {
         self.audio_manager.clone()
     }
 
+    pub fn set_audio_manager(&mut self, audio_manager: Arc<AudioManager>) {
+        self.se_player = SePlayer::new(audio_manager.clone());
+        self.bgm_player = BgmPlayer::new(audio_manager.clone());
+        self.audio_manager = audio_manager;
+    }
+
+    pub fn set_vfs(&mut self, vfs: Vfs) {
+        self.vfs = vfs;
+    }
+
+    pub fn vfs(&self) -> &Vfs {
+        &self.vfs
+    }
+
+    pub fn vfs_mut(&mut self) -> &mut Vfs {
+        &mut self.vfs
+    }
+
+    pub fn set_nls(&mut self, nls: Nls) {
+        self.nls = nls;
+    }
+
+    pub fn motion_manager(&self) -> &MotionManager {
+        &self.motion_manager
+    }
+
+    pub fn motion_manager_mut(&mut self) -> &mut MotionManager {
+        &mut self.motion_manager
+    }
+
+    pub fn inputs_manager(&self) -> &InputManager {
+        &self.inputs_manager
+    }
+
+    pub fn inputs_manager_mut(&mut self) -> &mut InputManager {
+        &mut self.inputs_manager
+    }
+
+    pub fn save_manager(&self) -> &SaveManager {
+        &self.save_manager
+    }
+
+    pub fn save_manager_mut(&mut self) -> &mut SaveManager {
+        &mut self.save_manager
+    }
+
+    pub fn fontface_manager(&self) -> &FontEnumerator {
+        &self.fontface_manager
+    }
+
+    pub fn fontface_manager_mut(&mut self) -> &mut FontEnumerator {
+        &mut self.fontface_manager
+    }
+
+    pub fn timer_manager_mut(&mut self) -> &mut TimerManager {
+        &mut self.timer_manager
+    }
+
+    pub fn video_manager(&self) -> &VideoPlayerManager {
+        &self.video_manager
+    }
+
+    pub fn video_manager_mut(&mut self) -> &mut VideoPlayerManager {
+        &mut self.video_manager
+    }
+
+    pub fn video_and_motion_mut(&mut self) -> (&mut VideoPlayerManager, &mut MotionManager) {
+        (&mut self.video_manager, &mut self.motion_manager)
+    }
+
+    pub fn thread_wrapper_mut(&mut self) -> &mut ThreadWrapper {
+        &mut self.thread_wrapper
+    }
+
     pub fn set_prim_root(&mut self, root: i16) {
         self.root_prim = Some(root);
     }

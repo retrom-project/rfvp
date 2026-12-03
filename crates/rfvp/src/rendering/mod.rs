@@ -1,5 +1,5 @@
-#[cfg(all(not(feature = "no_std"), feature = "gpu-render"))]
-pub(crate) mod gpu_prim;
+#[cfg(all(not(feature = "no_std"), any(feature = "gpu-render", feature = "retrom-web")))]
+pub mod gpu_prim;
 #[cfg(feature = "no_std")]
 pub(crate) mod prim_commands;
 #[cfg(all(not(feature = "no_std"), feature = "gpu-render"))]

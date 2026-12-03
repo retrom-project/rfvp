@@ -39,3 +39,8 @@ platform/wasm/pkg/*
 
 .metals/
 *.efi
+build/
+platform/retrom/node_modules/
+__pycache__/
+*.pyc
+

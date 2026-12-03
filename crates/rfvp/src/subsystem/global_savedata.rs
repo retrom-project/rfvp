@@ -149,7 +149,11 @@ pub fn save_global_savedata_v1(game_data: &GameData) -> Result<()> {
     };
     let out = encode_global_savedata_v1(game_data)?;
     storage
-        .write(GLOBAL_SAVE_STORAGE_PATH, &out)
+        .write_with_kind(
+            GLOBAL_SAVE_STORAGE_PATH,
+            &out,
+            crate::host_api::RfvpWriteKind::GlobalOrMetadata,
+        )
         .map_err(|err| anyhow::anyhow!("write {GLOBAL_SAVE_STORAGE_PATH}: {err:?}"))
 }
 

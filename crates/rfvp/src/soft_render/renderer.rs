@@ -79,6 +79,33 @@ impl SoftRenderer {
         self.stats
     }
 
+    pub fn pixels_rgba8(&self) -> &[u8] {
+        self.framebuffer.pixels()
+    }
+
+    /// Render the current scene (or reuse the last rendered framebuffer when `already_rendered`)
+    /// and downscale cleanly to `thumb_w x thumb_h` RGBA8 for native save thumbnails.
+    pub fn capture_thumbnail_rgba(&self, thumb_w: u32, thumb_h: u32) -> Vec<u8> {
+        let fb = &self.framebuffer;
+        let tw = thumb_w.max(1);
+        let th = thumb_h.max(1);
+        let (w, h) = (fb.width(), fb.height());
+        if fb.format() == PixelFormat::Rgba8 && fb.stride() == (w as usize) * 4 {
+            if w == tw && h == th {
+                return fb.pixels().to_vec();
+            }
+            return crate::host_api::soft_raster::downscale_rgba8(fb.pixels(), w, h, tw, th);
+        }
+        let Some(rgba) = self.framebuffer_rgba() else {
+            return vec![0u8; (tw as usize) * (th as usize) * 4];
+        };
+        if w == tw && h == th {
+            rgba.into_raw()
+        } else {
+            crate::host_api::soft_raster::downscale_rgba8(rgba.as_raw(), w, h, tw, th)
+        }
+    }
+
     pub fn render_frame(
         &mut self,
         motion: &MotionManager,
@@ -108,7 +135,7 @@ impl SoftRenderer {
         let graphs = motion.graphs();
         let snow_motions = motion.snow_motions();
 
-        let mut visit = vec![0u8; 4096];
+        let mut visit = [0u8; 4096];
         self.render_tree(
             prim_manager,
             &motion.color_manager,
@@ -128,14 +155,30 @@ impl SoftRenderer {
         if let Some(image) = self.mask_frame.image.take() {
             let (w, h) = self.virtual_size;
             self.additive = false;
-            for y in 0..h {
-                for x in 0..w {
-                    let color = if image.dimensions() == (w, h) {
-                        rgba_to_vec4(image.get_pixel(x, y).0)
-                    } else {
-                        sample_linear(&image, vec2((x as f32 + 0.5)/w as f32, (y as f32 + 0.5)/h as f32))
-                    };
-                    self.blend_pixel(x, y, color);
+            if self.framebuffer.format() == PixelFormat::Rgba8
+                && image.dimensions() == (w, h)
+                && image.as_rgba8().is_some()
+            {
+                let rgba = image.as_rgba8().unwrap();
+                let src_raw = rgba.as_raw();
+                let src_stride = (w as usize) * 4;
+                let dst_stride = self.framebuffer.stride();
+                let dst_pixels = self.framebuffer.pixels_mut();
+                for y in 0..h as usize {
+                    let srow = &src_raw[y * src_stride..y * src_stride + src_stride];
+                    let drow = &mut dst_pixels[y * dst_stride..y * dst_stride + src_stride];
+                    blit_rgba8_opaque_or_alpha_row(drow, srow);
+                }
+            } else {
+                for y in 0..h {
+                    for x in 0..w {
+                        let color = if image.dimensions() == (w, h) {
+                            rgba_to_vec4(image.get_pixel(x, y).0)
+                        } else {
+                            sample_linear(&image, vec2((x as f32 + 0.5)/w as f32, (y as f32 + 0.5)/h as f32))
+                        };
+                        self.blend_pixel(x, y, color);
+                    }
                 }
             }
             self.mask_frame.image = Some(image);
@@ -173,7 +216,7 @@ impl SoftRenderer {
 
         let root = prim_manager.get_custom_root_prim_id() as i16;
         if root != 0 {
-            let mut visit = vec![0u8; 4096];
+            let mut visit = [0u8; 4096];
             self.render_tree(
                 prim_manager,
                 &motion.color_manager,
@@ -356,13 +399,24 @@ impl SoftRenderer {
     fn framebuffer_rgba(&self) -> Option<image::RgbaImage> {
         let fb = &self.framebuffer;
         let (w, h) = (fb.width(), fb.height());
-        let bpp = fb.format().bytes_per_pixel();
-        let mut rgba = Vec::with_capacity((w * h * 4) as usize);
-        for y in 0..h as usize {
-            for px in fb.pixels()[y * fb.stride()..][..w as usize * bpp].chunks_exact(bpp) {
-                match fb.format() {
-                    PixelFormat::Rgba8 => rgba.extend_from_slice(&[px[0], px[1], px[2], px[3]]),
-                    PixelFormat::Bgra8 => rgba.extend_from_slice(&[px[2], px[1], px[0], px[3]]),
+        let row_bytes = (w as usize) * 4;
+        let stride = fb.stride();
+        let src = fb.pixels();
+        if fb.format() == PixelFormat::Rgba8 && stride == row_bytes {
+            return image::RgbaImage::from_raw(w, h, src[..row_bytes * h as usize].to_vec());
+        }
+        let mut rgba = Vec::with_capacity(row_bytes * h as usize);
+        match fb.format() {
+            PixelFormat::Rgba8 => {
+                for y in 0..h as usize {
+                    rgba.extend_from_slice(&src[y * stride..y * stride + row_bytes]);
+                }
+            }
+            PixelFormat::Bgra8 => {
+                for y in 0..h as usize {
+                    for px in src[y * stride..y * stride + row_bytes].chunks_exact(4) {
+                        rgba.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
+                    }
                 }
             }
         }
@@ -837,6 +891,26 @@ impl SoftRenderer {
         color: Vec4,
         texture: TextureRef<'_>,
     ) -> Result<(), SoftRenderError> {
+        if color.w <= 0.0 || dst_w <= 0.0 || dst_h <= 0.0 {
+            return Ok(());
+        }
+        // Fast path: axis-aligned quads (zero rotation/skew, positive scale) cover nearly all
+        // VN backgrounds, sprites, text boxes, UI buttons, and color tiles.
+        let no_rot = model.x_axis.y.abs() <= 1e-5
+            && model.y_axis.x.abs() <= 1e-5
+            && model.x_axis.x > 0.0
+            && model.y_axis.y > 0.0;
+        if self.framebuffer.format() == PixelFormat::Rgba8 {
+            if no_rot {
+                self.draw_axis_aligned_rgba8(model, dst_w, dst_h, uv0, uv1, color, texture);
+            } else {
+                self.draw_affine_quad_rgba8(model, dst_w, dst_h, uv0, uv1, color, texture);
+            }
+            self.stats.quad_count += 1;
+            self.stats.draw_calls += 1;
+            return Ok(());
+        }
+
         let p0 = model.transform_point3(vec3(0.0, dst_h, 0.0)).truncate();
         let p1 = model.transform_point3(vec3(0.0, 0.0, 0.0)).truncate();
         let p2 = model.transform_point3(vec3(dst_w, dst_h, 0.0)).truncate();
@@ -866,6 +940,433 @@ impl SoftRenderer {
         self.stats.quad_count += 1;
         self.stats.draw_calls += 1;
         Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_axis_aligned_rgba8(
+        &mut self,
+        model: Mat4,
+        dst_w: f32,
+        dst_h: f32,
+        uv0: Vec2,
+        uv1: Vec2,
+        color: Vec4,
+        texture: TextureRef<'_>,
+    ) {
+        let x0f = model.w_axis.x;
+        let y0f = model.w_axis.y;
+        let x1f = x0f + model.x_axis.x * dst_w;
+        let y1f = y0f + model.y_axis.y * dst_h;
+        let fb_w = self.framebuffer.width() as i32;
+        let fb_h = self.framebuffer.height() as i32;
+        let min_x = (x0f.floor() as i32).max(0);
+        let min_y = (y0f.floor() as i32).max(0);
+        let max_x = (x1f.ceil() as i32).min(fb_w);
+        let max_y = (y1f.ceil() as i32).min(fb_h);
+        if min_x >= max_x || min_y >= max_y {
+            return;
+        }
+
+        let cr = (color.x.clamp(0.0, 1.0) * 255.0).round() as u32;
+        let cg = (color.y.clamp(0.0, 1.0) * 255.0).round() as u32;
+        let cb = (color.z.clamp(0.0, 1.0) * 255.0).round() as u32;
+        let ca = (color.w.clamp(0.0, 1.0) * 255.0).round() as u32;
+        if ca == 0 {
+            return;
+        }
+        let additive = self.additive;
+        let stride = self.framebuffer.stride();
+        let dst_pixels = self.framebuffer.pixels_mut();
+
+        let src_img = match texture {
+            TextureRef::White => {
+                if !additive && ca == 255 {
+                    let px = [cr as u8, cg as u8, cb as u8, 255];
+                    let quad = [
+                        px[0], px[1], px[2], px[3], px[0], px[1], px[2], px[3], px[0], px[1],
+                        px[2], px[3], px[0], px[1], px[2], px[3],
+                    ];
+                    for y in min_y..max_y {
+                        let drow = &mut dst_pixels[(y as usize) * stride + (min_x as usize) * 4
+                            ..(y as usize) * stride + (max_x as usize) * 4];
+                        let mut chunks = drow.chunks_exact_mut(16);
+                        for c in &mut chunks {
+                            c.copy_from_slice(&quad);
+                        }
+                        for c in chunks.into_remainder().chunks_exact_mut(4) {
+                            c.copy_from_slice(&px);
+                        }
+                    }
+                } else {
+                    let inv = 255 - ca;
+                    let sr_a = cr * ca;
+                    let sg_a = cg * ca;
+                    let sb_a = cb * ca;
+                    let add_r = div255(sr_a);
+                    let add_g = div255(sg_a);
+                    let add_b = div255(sb_a);
+                    for y in min_y..max_y {
+                        let drow = &mut dst_pixels[(y as usize) * stride + (min_x as usize) * 4
+                            ..(y as usize) * stride + (max_x as usize) * 4];
+                        if additive {
+                            for d in drow.chunks_exact_mut(4) {
+                                d[0] = (d[0] as u32 + add_r).min(255) as u8;
+                                d[1] = (d[1] as u32 + add_g).min(255) as u8;
+                                d[2] = (d[2] as u32 + add_b).min(255) as u8;
+                            }
+                        } else {
+                            for d in drow.chunks_exact_mut(4) {
+                                d[0] = div255(sr_a + d[0] as u32 * inv) as u8;
+                                d[1] = div255(sg_a + d[1] as u32 * inv) as u8;
+                                d[2] = div255(sb_a + d[2] as u32 * inv) as u8;
+                                d[3] = 255;
+                            }
+                        }
+                    }
+                }
+                return;
+            }
+            TextureRef::PrevFrame(image) => image,
+            TextureRef::Graph { image, .. } => image,
+        };
+
+        let Some(src_slice) = SrcImageSlice::from_dynamic(src_img) else {
+            // Non-standard DynamicImage fallback (rare): use triangle path.
+            let p0 = model.transform_point3(vec3(0.0, dst_h, 0.0)).truncate();
+            let p1 = model.transform_point3(vec3(0.0, 0.0, 0.0)).truncate();
+            let p2 = model.transform_point3(vec3(dst_w, dst_h, 0.0)).truncate();
+            let p3 = model.transform_point3(vec3(dst_w, 0.0, 0.0)).truncate();
+            let v0 = Vertex { pos: p0, color, uv: vec2(uv0.x, uv1.y) };
+            let v1 = Vertex { pos: p1, color, uv: vec2(uv0.x, uv0.y) };
+            let v2 = Vertex { pos: p2, color, uv: vec2(uv1.x, uv1.y) };
+            let v3 = Vertex { pos: p3, color, uv: vec2(uv1.x, uv0.y) };
+            self.raster_triangle(v0, v1, v2, texture);
+            self.raster_triangle(v2, v1, v3, texture);
+            return;
+        };
+
+        let (tw, th) = src_slice.dimensions();
+        if tw == 0 || th == 0 {
+            return;
+        }
+        let span_x = (x1f - x0f).max(1e-5);
+        let span_y = (y1f - y0f).max(1e-5);
+        let u_start = uv0.x * tw as f32;
+        let u_span = (uv1.x - uv0.x) * tw as f32;
+        let v_start = uv0.y * th as f32;
+        let v_span = (uv1.y - uv0.y) * th as f32;
+
+        let du = u_span / span_x;
+        let dv = v_span / span_y;
+        let unit_scale = (du - 1.0).abs() <= 1e-4 && (dv - 1.0).abs() <= 1e-4;
+        let white_tint = cr == 255 && cg == 255 && cb == 255;
+
+        if let SrcImageSlice::Rgba8 { raw: src_raw, .. } = src_slice {
+            let src_stride = (tw as usize) * 4;
+            if unit_scale && white_tint {
+                let sx_base = (u_start + (min_x as f32 + 0.5 - x0f) * du).floor() as i32;
+                let sy_base = (v_start + (min_y as f32 + 0.5 - y0f) * dv).floor() as i32;
+                let tw_i = tw as i32;
+                let th_i = th as i32;
+                let count = (max_x - min_x) as usize;
+
+                for row_i in 0..(max_y - min_y) as usize {
+                    let sy = (sy_base + row_i as i32).clamp(0, th_i - 1) as usize;
+                    let srow = &src_raw[sy * src_stride..sy * src_stride + src_stride];
+                    let dy = (min_y as usize) + row_i;
+                    let drow = &mut dst_pixels[dy * stride + (min_x as usize) * 4..dy * stride + (max_x as usize) * 4];
+
+                    if sx_base >= 0 && sx_base + count as i32 <= tw_i {
+                        let sslice = &srow[(sx_base as usize) * 4..(sx_base as usize + count) * 4];
+                        if !additive && ca == 255 {
+                            blit_rgba8_opaque_or_alpha_row(drow, sslice);
+                        } else if !additive {
+                            blit_rgba8_alpha_scale_row(drow, sslice, ca);
+                        } else {
+                            blit_rgba8_additive_row(drow, sslice, ca);
+                        }
+                        continue;
+                    }
+
+                    for col in 0..count {
+                        let sx = (sx_base + col as i32).clamp(0, tw_i - 1) as usize * 4;
+                        let a = div255(srow[sx + 3] as u32 * ca);
+                        if a == 0 {
+                            continue;
+                        }
+                        let off = col * 4;
+                        if additive {
+                            drow[off] = (drow[off] as u32 + div255(srow[sx] as u32 * a)).min(255) as u8;
+                            drow[off + 1] = (drow[off + 1] as u32 + div255(srow[sx + 1] as u32 * a)).min(255) as u8;
+                            drow[off + 2] = (drow[off + 2] as u32 + div255(srow[sx + 2] as u32 * a)).min(255) as u8;
+                        } else if a == 255 {
+                            drow[off..off + 4].copy_from_slice(&srow[sx..sx + 4]);
+                        } else {
+                            let inv = 255 - a;
+                            drow[off] = div255(srow[sx] as u32 * a + drow[off] as u32 * inv) as u8;
+                            drow[off + 1] = div255(srow[sx + 1] as u32 * a + drow[off + 1] as u32 * inv) as u8;
+                            drow[off + 2] = div255(srow[sx + 2] as u32 * a + drow[off + 2] as u32 * inv) as u8;
+                            drow[off + 3] = 255;
+                        }
+                    }
+                }
+                return;
+            }
+        }
+
+        // Scaled / LumaA8 / Rgb8 axis-aligned blit with fixed-point stepping.
+        let tw_max = (tw - 1) as i32;
+        let th_max = (th - 1) as i32;
+        let du_fp = (du * 65536.0) as i64;
+        let u0_fp = ((u_start + (min_x as f32 + 0.5 - x0f) * du) * 65536.0) as i64;
+        let dv_fp = (dv * 65536.0) as i64;
+        let mut v_fp = ((v_start + (min_y as f32 + 0.5 - y0f) * dv) * 65536.0) as i64;
+
+        for y in min_y..max_y {
+            let sy = ((v_fp >> 16) as i32).clamp(0, th_max) as usize;
+            v_fp += dv_fp;
+            let drow = &mut dst_pixels[(y as usize) * stride + (min_x as usize) * 4..(y as usize) * stride + (max_x as usize) * 4];
+            let mut u_fp = u0_fp;
+            match src_slice {
+                SrcImageSlice::Rgba8 { raw, .. } => {
+                    let srow = &raw[sy * (tw as usize) * 4..(sy + 1) * (tw as usize) * 4];
+                    for d in drow.chunks_exact_mut(4) {
+                        let sx = ((u_fp >> 16) as i32).clamp(0, tw_max) as usize * 4;
+                        u_fp += du_fp;
+                        let sa = srow[sx + 3] as u32;
+                        if sa == 0 {
+                            continue;
+                        }
+                        let a = if ca == 255 { sa } else { div255(sa * ca) };
+                        if a == 0 {
+                            continue;
+                        }
+                        let sr = if white_tint { srow[sx] as u32 } else { div255(srow[sx] as u32 * cr) };
+                        let sg = if white_tint { srow[sx + 1] as u32 } else { div255(srow[sx + 1] as u32 * cg) };
+                        let sb = if white_tint { srow[sx + 2] as u32 } else { div255(srow[sx + 2] as u32 * cb) };
+                        blend_rgba8_pixel_u32(d, sr, sg, sb, a, additive);
+                    }
+                }
+                SrcImageSlice::LumaA8 { raw, .. } => {
+                    let srow = &raw[sy * (tw as usize) * 2..(sy + 1) * (tw as usize) * 2];
+                    for d in drow.chunks_exact_mut(4) {
+                        let sx = ((u_fp >> 16) as i32).clamp(0, tw_max) as usize * 2;
+                        u_fp += du_fp;
+                        let sa = srow[sx + 1] as u32;
+                        if sa == 0 {
+                            continue;
+                        }
+                        let a = if ca == 255 { sa } else { div255(sa * ca) };
+                        if a == 0 {
+                            continue;
+                        }
+                        let lum = srow[sx] as u32;
+                        let (sr, sg, sb) = if white_tint {
+                            (lum, lum, lum)
+                        } else {
+                            (div255(lum * cr), div255(lum * cg), div255(lum * cb))
+                        };
+                        blend_rgba8_pixel_u32(d, sr, sg, sb, a, additive);
+                    }
+                }
+                SrcImageSlice::Rgb8 { raw, .. } => {
+                    let srow = &raw[sy * (tw as usize) * 3..(sy + 1) * (tw as usize) * 3];
+                    for d in drow.chunks_exact_mut(4) {
+                        let sx = ((u_fp >> 16) as i32).clamp(0, tw_max) as usize * 3;
+                        u_fp += du_fp;
+                        let sr = if white_tint { srow[sx] as u32 } else { div255(srow[sx] as u32 * cr) };
+                        let sg = if white_tint { srow[sx + 1] as u32 } else { div255(srow[sx + 1] as u32 * cg) };
+                        let sb = if white_tint { srow[sx + 2] as u32 } else { div255(srow[sx + 2] as u32 * cb) };
+                        blend_rgba8_pixel_u32(d, sr, sg, sb, ca, additive);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Fast fixed-point scanline rasterizer for arbitrary 2D affine-transformed quads
+    /// (rotation, negative-scale flips, skew, perspective-free V3D transforms, and PrevFrame
+    /// trails). Replaces per-pixel float triangle/DynamicImage fallback with exact parallelogram
+    /// edge-span clipping and 16.16 fixed-point texture stepping.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_affine_quad_rgba8(
+        &mut self,
+        model: Mat4,
+        dst_w: f32,
+        dst_h: f32,
+        uv0: Vec2,
+        uv1: Vec2,
+        color: Vec4,
+        texture: TextureRef<'_>,
+    ) {
+        let a = model.x_axis.x;
+        let b = model.y_axis.x;
+        let tx = model.w_axis.x;
+        let c = model.x_axis.y;
+        let d = model.y_axis.y;
+        let ty = model.w_axis.y;
+        let det = a * d - b * c;
+        if det.abs() <= 1e-8 {
+            return;
+        }
+
+        let cr = (color.x.clamp(0.0, 1.0) * 255.0).round() as u32;
+        let cg = (color.y.clamp(0.0, 1.0) * 255.0).round() as u32;
+        let cb = (color.z.clamp(0.0, 1.0) * 255.0).round() as u32;
+        let ca = (color.w.clamp(0.0, 1.0) * 255.0).round() as u32;
+        if ca == 0 {
+            return;
+        }
+
+        let src_slice = match texture {
+            TextureRef::White => None,
+            TextureRef::PrevFrame(img) | TextureRef::Graph { image: img, .. } => {
+                match SrcImageSlice::from_dynamic(img) {
+                    Some(s) => Some(s),
+                    None => {
+                        let p0 = model.transform_point3(vec3(0.0, dst_h, 0.0)).truncate();
+                        let p1 = model.transform_point3(vec3(0.0, 0.0, 0.0)).truncate();
+                        let p2 = model.transform_point3(vec3(dst_w, dst_h, 0.0)).truncate();
+                        let p3 = model.transform_point3(vec3(dst_w, 0.0, 0.0)).truncate();
+                        let v0 = Vertex { pos: p0, color, uv: vec2(uv0.x, uv1.y) };
+                        let v1 = Vertex { pos: p1, color, uv: vec2(uv0.x, uv0.y) };
+                        let v2 = Vertex { pos: p2, color, uv: vec2(uv1.x, uv1.y) };
+                        let v3 = Vertex { pos: p3, color, uv: vec2(uv1.x, uv0.y) };
+                        self.raster_triangle(v0, v1, v2, texture);
+                        self.raster_triangle(v2, v1, v3, texture);
+                        return;
+                    }
+                }
+            }
+        };
+
+        let q = [
+            vec2(tx, ty),
+            vec2(tx + a * dst_w, ty + c * dst_w),
+            vec2(tx + a * dst_w + b * dst_h, ty + c * dst_w + d * dst_h),
+            vec2(tx + b * dst_h, ty + d * dst_h),
+        ];
+        let fb_w = self.framebuffer.width() as i32;
+        let fb_h = self.framebuffer.height() as i32;
+        let min_y = (q[0].y.min(q[1].y).min(q[2].y).min(q[3].y).floor() as i32).max(0);
+        let max_y = (q[0].y.max(q[1].y).max(q[2].y).max(q[3].y).ceil() as i32).min(fb_h);
+        if min_y >= max_y {
+            return;
+        }
+
+        let additive = self.additive;
+        let white_tint = cr == 255 && cg == 255 && cb == 255;
+        let stride = self.framebuffer.stride();
+        let dst_pixels = self.framebuffer.pixels_mut();
+
+        let Some(src_slice) = src_slice else {
+            for y in min_y..max_y {
+                let Some((x0, x1)) = parallelogram_scanline_span(&q, y as f32 + 0.5, fb_w) else {
+                    continue;
+                };
+                let drow = &mut dst_pixels[(y as usize) * stride + (x0 as usize) * 4..(y as usize) * stride + (x1 as usize) * 4];
+                for px in drow.chunks_exact_mut(4) {
+                    blend_rgba8_pixel_u32(px, cr, cg, cb, ca, additive);
+                }
+            }
+            return;
+        };
+
+        let (tw, th) = src_slice.dimensions();
+        if tw == 0 || th == 0 {
+            return;
+        }
+        let inv_det = 1.0 / det;
+        let u_start = uv0.x * tw as f32;
+        let u_span = (uv1.x - uv0.x) * tw as f32;
+        let v_start = uv0.y * th as f32;
+        let v_span = (uv1.y - uv0.y) * th as f32;
+
+        let u_scale = u_span * inv_det / dst_w;
+        let v_scale = v_span * inv_det / dst_h;
+        let du_dx = d * u_scale;
+        let du_dy = -b * u_scale;
+        let dv_dx = -c * v_scale;
+        let dv_dy = a * v_scale;
+
+        let du_dx_fp = (du_dx * 65536.0) as i64;
+        let dv_dx_fp = (dv_dx * 65536.0) as i64;
+        let tw_max = (tw - 1) as i32;
+        let th_max = (th - 1) as i32;
+        let tw_usize = tw as usize;
+
+        for y in min_y..max_y {
+            let py = y as f32 + 0.5;
+            let Some((x0, x1)) = parallelogram_scanline_span(&q, py, fb_w) else {
+                continue;
+            };
+            let dx0 = x0 as f32 + 0.5 - tx;
+            let dy0 = py - ty;
+            let mut u_fp = ((u_start + dx0 * du_dx + dy0 * du_dy) * 65536.0) as i64;
+            let mut v_fp = ((v_start + dx0 * dv_dx + dy0 * dv_dy) * 65536.0) as i64;
+            let drow = &mut dst_pixels[(y as usize) * stride + (x0 as usize) * 4..(y as usize) * stride + (x1 as usize) * 4];
+
+            match src_slice {
+                SrcImageSlice::Rgba8 { raw, .. } => {
+                    for px in drow.chunks_exact_mut(4) {
+                        let sx = ((u_fp >> 16) as i32).clamp(0, tw_max) as usize;
+                        let sy = ((v_fp >> 16) as i32).clamp(0, th_max) as usize;
+                        u_fp += du_dx_fp;
+                        v_fp += dv_dx_fp;
+                        let off = (sy * tw_usize + sx) * 4;
+                        let sa = raw[off + 3] as u32;
+                        if sa == 0 {
+                            continue;
+                        }
+                        let a_eff = if ca == 255 { sa } else { div255(sa * ca) };
+                        if a_eff == 0 {
+                            continue;
+                        }
+                        let sr = if white_tint { raw[off] as u32 } else { div255(raw[off] as u32 * cr) };
+                        let sg = if white_tint { raw[off + 1] as u32 } else { div255(raw[off + 1] as u32 * cg) };
+                        let sb = if white_tint { raw[off + 2] as u32 } else { div255(raw[off + 2] as u32 * cb) };
+                        blend_rgba8_pixel_u32(px, sr, sg, sb, a_eff, additive);
+                    }
+                }
+                SrcImageSlice::LumaA8 { raw, .. } => {
+                    for px in drow.chunks_exact_mut(4) {
+                        let sx = ((u_fp >> 16) as i32).clamp(0, tw_max) as usize;
+                        let sy = ((v_fp >> 16) as i32).clamp(0, th_max) as usize;
+                        u_fp += du_dx_fp;
+                        v_fp += dv_dx_fp;
+                        let off = (sy * tw_usize + sx) * 2;
+                        let sa = raw[off + 1] as u32;
+                        if sa == 0 {
+                            continue;
+                        }
+                        let a_eff = if ca == 255 { sa } else { div255(sa * ca) };
+                        if a_eff == 0 {
+                            continue;
+                        }
+                        let lum = raw[off] as u32;
+                        let (sr, sg, sb) = if white_tint {
+                            (lum, lum, lum)
+                        } else {
+                            (div255(lum * cr), div255(lum * cg), div255(lum * cb))
+                        };
+                        blend_rgba8_pixel_u32(px, sr, sg, sb, a_eff, additive);
+                    }
+                }
+                SrcImageSlice::Rgb8 { raw, .. } => {
+                    for px in drow.chunks_exact_mut(4) {
+                        let sx = ((u_fp >> 16) as i32).clamp(0, tw_max) as usize;
+                        let sy = ((v_fp >> 16) as i32).clamp(0, th_max) as usize;
+                        u_fp += du_dx_fp;
+                        v_fp += dv_dx_fp;
+                        let off = (sy * tw_usize + sx) * 3;
+                        let sr = if white_tint { raw[off] as u32 } else { div255(raw[off] as u32 * cr) };
+                        let sg = if white_tint { raw[off + 1] as u32 } else { div255(raw[off + 1] as u32 * cg) };
+                        let sb = if white_tint { raw[off + 2] as u32 } else { div255(raw[off + 2] as u32 * cb) };
+                        blend_rgba8_pixel_u32(px, sr, sg, sb, ca, additive);
+                    }
+                }
+            }
+        }
     }
 
     fn fill_rect(&mut self, x: f32, y: f32, w: f32, h: f32, color: Vec4) {
@@ -1043,4 +1544,309 @@ fn rgba_to_vec4(px: [u8; 4]) -> Vec4 {
         px[2] as f32 / 255.0,
         px[3] as f32 / 255.0,
     )
+}
+
+#[inline(always)]
+fn div255(x: u32) -> u32 {
+    let t = x + 128;
+    (t + (t >> 8)) >> 8
+}
+
+#[inline(always)]
+fn blend_one_opaque_or_alpha(d: &mut [u8], s: &[u8]) {
+    let a = s[3] as u32;
+    if a == 0 {
+        return;
+    }
+    if a == 255 {
+        d.copy_from_slice(s);
+    } else {
+        let inv = 255 - a;
+        d[0] = div255(s[0] as u32 * a + d[0] as u32 * inv) as u8;
+        d[1] = div255(s[1] as u32 * a + d[1] as u32 * inv) as u8;
+        d[2] = div255(s[2] as u32 * a + d[2] as u32 * inv) as u8;
+        d[3] = 255;
+    }
+}
+
+fn blit_rgba8_opaque_or_alpha_row(drow: &mut [u8], srow: &[u8]) {
+    let mut d16 = drow.chunks_exact_mut(16);
+    let mut s16 = srow.chunks_exact(16);
+    for (dc, sc) in (&mut d16).zip(&mut s16) {
+        let a_and = sc[3] & sc[7] & sc[11] & sc[15];
+        if a_and == 255 {
+            dc.copy_from_slice(sc);
+            continue;
+        }
+        let a_or = sc[3] | sc[7] | sc[11] | sc[15];
+        if a_or == 0 {
+            continue;
+        }
+        blend_one_opaque_or_alpha(&mut dc[0..4], &sc[0..4]);
+        blend_one_opaque_or_alpha(&mut dc[4..8], &sc[4..8]);
+        blend_one_opaque_or_alpha(&mut dc[8..12], &sc[8..12]);
+        blend_one_opaque_or_alpha(&mut dc[12..16], &sc[12..16]);
+    }
+    for (d, s) in d16
+        .into_remainder()
+        .chunks_exact_mut(4)
+        .zip(s16.remainder().chunks_exact(4))
+    {
+        blend_one_opaque_or_alpha(d, s);
+    }
+}
+
+#[inline(always)]
+fn blend_one_alpha_scale(d: &mut [u8], s: &[u8], ca: u32) {
+    let sa = s[3] as u32;
+    if sa == 0 {
+        return;
+    }
+    let a = div255(sa * ca);
+    if a == 0 {
+        return;
+    }
+    let inv = 255 - a;
+    d[0] = div255(s[0] as u32 * a + d[0] as u32 * inv) as u8;
+    d[1] = div255(s[1] as u32 * a + d[1] as u32 * inv) as u8;
+    d[2] = div255(s[2] as u32 * a + d[2] as u32 * inv) as u8;
+    d[3] = 255;
+}
+
+fn blit_rgba8_alpha_scale_row(drow: &mut [u8], srow: &[u8], ca: u32) {
+    let mut d16 = drow.chunks_exact_mut(16);
+    let mut s16 = srow.chunks_exact(16);
+    for (dc, sc) in (&mut d16).zip(&mut s16) {
+        if (sc[3] | sc[7] | sc[11] | sc[15]) == 0 {
+            continue;
+        }
+        blend_one_alpha_scale(&mut dc[0..4], &sc[0..4], ca);
+        blend_one_alpha_scale(&mut dc[4..8], &sc[4..8], ca);
+        blend_one_alpha_scale(&mut dc[8..12], &sc[8..12], ca);
+        blend_one_alpha_scale(&mut dc[12..16], &sc[12..16], ca);
+    }
+    for (d, s) in d16
+        .into_remainder()
+        .chunks_exact_mut(4)
+        .zip(s16.remainder().chunks_exact(4))
+    {
+        blend_one_alpha_scale(d, s, ca);
+    }
+}
+
+#[inline(always)]
+fn blend_one_additive(d: &mut [u8], s: &[u8], ca: u32) {
+    let sa = s[3] as u32;
+    if sa == 0 {
+        return;
+    }
+    let a = if ca == 255 { sa } else { div255(sa * ca) };
+    if a == 0 {
+        return;
+    }
+    d[0] = (d[0] as u32 + div255(s[0] as u32 * a)).min(255) as u8;
+    d[1] = (d[1] as u32 + div255(s[1] as u32 * a)).min(255) as u8;
+    d[2] = (d[2] as u32 + div255(s[2] as u32 * a)).min(255) as u8;
+}
+
+fn blit_rgba8_additive_row(drow: &mut [u8], srow: &[u8], ca: u32) {
+    let mut d16 = drow.chunks_exact_mut(16);
+    let mut s16 = srow.chunks_exact(16);
+    for (dc, sc) in (&mut d16).zip(&mut s16) {
+        if (sc[3] | sc[7] | sc[11] | sc[15]) == 0 {
+            continue;
+        }
+        blend_one_additive(&mut dc[0..4], &sc[0..4], ca);
+        blend_one_additive(&mut dc[4..8], &sc[4..8], ca);
+        blend_one_additive(&mut dc[8..12], &sc[8..12], ca);
+        blend_one_additive(&mut dc[12..16], &sc[12..16], ca);
+    }
+    for (d, s) in d16
+        .into_remainder()
+        .chunks_exact_mut(4)
+        .zip(s16.remainder().chunks_exact(4))
+    {
+        blend_one_additive(d, s, ca);
+    }
+}
+
+#[derive(Clone, Copy)]
+enum SrcImageSlice<'a> {
+    Rgba8 { raw: &'a [u8], w: u32, h: u32 },
+    LumaA8 { raw: &'a [u8], w: u32, h: u32 },
+    Rgb8 { raw: &'a [u8], w: u32, h: u32 },
+}
+
+impl<'a> SrcImageSlice<'a> {
+    fn from_dynamic(img: &'a DynamicImage) -> Option<Self> {
+        match img {
+            DynamicImage::ImageRgba8(i) => {
+                let (w, h) = i.dimensions();
+                Some(Self::Rgba8 { raw: i.as_raw(), w, h })
+            }
+            DynamicImage::ImageLumaA8(i) => {
+                let (w, h) = i.dimensions();
+                Some(Self::LumaA8 { raw: i.as_raw(), w, h })
+            }
+            DynamicImage::ImageRgb8(i) => {
+                let (w, h) = i.dimensions();
+                Some(Self::Rgb8 { raw: i.as_raw(), w, h })
+            }
+            _ => None,
+        }
+    }
+
+    #[inline(always)]
+    fn dimensions(&self) -> (u32, u32) {
+        match *self {
+            Self::Rgba8 { w, h, .. } | Self::LumaA8 { w, h, .. } | Self::Rgb8 { w, h, .. } => {
+                (w, h)
+            }
+        }
+    }
+}
+
+#[inline(always)]
+fn blend_rgba8_pixel_u32(d: &mut [u8], sr: u32, sg: u32, sb: u32, a: u32, additive: bool) {
+    if additive {
+        d[0] = (d[0] as u32 + div255(sr * a)).min(255) as u8;
+        d[1] = (d[1] as u32 + div255(sg * a)).min(255) as u8;
+        d[2] = (d[2] as u32 + div255(sb * a)).min(255) as u8;
+    } else if a == 255 {
+        d[0] = sr as u8;
+        d[1] = sg as u8;
+        d[2] = sb as u8;
+        d[3] = 255;
+    } else {
+        let inv = 255 - a;
+        d[0] = div255(sr * a + d[0] as u32 * inv) as u8;
+        d[1] = div255(sg * a + d[1] as u32 * inv) as u8;
+        d[2] = div255(sb * a + d[2] as u32 * inv) as u8;
+        d[3] = 255;
+    }
+}
+
+#[inline]
+fn parallelogram_scanline_span(q: &[Vec2; 4], py: f32, fb_w: i32) -> Option<(i32, i32)> {
+    let mut x_min = f32::INFINITY;
+    let mut x_max = f32::NEG_INFINITY;
+    let mut hits = 0u32;
+    for i in 0..4 {
+        let ea = q[i];
+        let eb = q[(i + 1) & 3];
+        if (ea.y <= py && eb.y > py) || (eb.y <= py && ea.y > py) {
+            let t = (py - ea.y) / (eb.y - ea.y);
+            let ix = ea.x + t * (eb.x - ea.x);
+            if ix < x_min {
+                x_min = ix;
+            }
+            if ix > x_max {
+                x_max = ix;
+            }
+            hits += 1;
+        }
+    }
+    if hits < 2 {
+        return None;
+    }
+    let x0 = ((x_min - 0.5).ceil() as i32).max(0);
+    let x1 = ((x_max - 0.5).ceil() as i32).min(fb_w);
+    if x0 < x1 {
+        Some((x0, x1))
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod fast_blit_tests {
+    use super::*;
+
+    #[test]
+    fn div255_matches_rounded_division_across_full_u8_product_range() {
+        for x in 0u32..=65025u32 {
+            assert_eq!(div255(x), (x + 127) / 255, "mismatch at x={x}");
+        }
+    }
+
+    #[test]
+    fn affine_and_luma_a8_blits_render_rotated_flipped_and_snow_textures() {
+        let mut r = SoftRenderer::new(16, 16, PixelFormat::Rgba8).unwrap();
+        r.framebuffer.clear_rgba(0, 0, 0, 255);
+
+        // 1. LumaA8 axis-aligned snow sprite at (2, 2)
+        let mut la = image::GrayAlphaImage::new(2, 2);
+        la.put_pixel(0, 0, image::LumaA([200, 255]));
+        la.put_pixel(1, 0, image::LumaA([100, 0]));
+        la.put_pixel(0, 1, image::LumaA([200, 255]));
+        la.put_pixel(1, 1, image::LumaA([200, 255]));
+        let dyn_la = DynamicImage::ImageLumaA8(la);
+        r.draw_textured_quad(
+            Mat4::from_translation(vec3(2.0, 2.0, 0.0)),
+            2.0,
+            2.0,
+            vec2(0.0, 0.0),
+            vec2(1.0, 1.0),
+            Vec4::ONE,
+            TextureRef::PrevFrame(&dyn_la),
+        )
+        .unwrap();
+        let px = r.pixels_rgba8();
+        let at = |x: usize, y: usize| &px[(y * 16 + x) * 4..(y * 16 + x) * 4 + 4];
+        assert_eq!(at(2, 2), &[200, 200, 200, 255]);
+        assert_eq!(at(3, 2), &[0, 0, 0, 255]); // alpha==0 preserved background
+
+        // 2. Rotated 90deg RGBA8 sprite (left red, right blue -> after 90deg CW around center: top red, bottom blue)
+        let mut img = image::RgbaImage::new(4, 4);
+        for y in 0..4 {
+            for x in 0..4 {
+                img.put_pixel(
+                    x,
+                    y,
+                    if x < 2 {
+                        image::Rgba([255, 0, 0, 255])
+                    } else {
+                        image::Rgba([0, 0, 255, 255])
+                    },
+                );
+            }
+        }
+        let dyn_rgba = DynamicImage::ImageRgba8(img);
+        let rot_model = Mat4::from_translation(vec3(10.0, 10.0, 0.0))
+            * Mat4::from_rotation_z(std::f32::consts::FRAC_PI_2)
+            * Mat4::from_translation(vec3(-2.0, -2.0, 0.0));
+        r.draw_textured_quad(
+            rot_model,
+            4.0,
+            4.0,
+            vec2(0.0, 0.0),
+            vec2(1.0, 1.0),
+            Vec4::ONE,
+            TextureRef::PrevFrame(&dyn_rgba),
+        )
+        .unwrap();
+        let px = r.pixels_rgba8();
+        let at = |x: usize, y: usize| &px[(y * 16 + x) * 4..(y * 16 + x) * 4 + 4];
+        assert_eq!(at(10, 8), &[255, 0, 0, 255]);
+        assert_eq!(at(10, 11), &[0, 0, 255, 255]);
+
+        // 3. Horizontally flipped RGBA8 sprite (sx = -1)
+        let flip_model = Mat4::from_translation(vec3(14.0, 2.0, 0.0))
+            * Mat4::from_scale(vec3(-1.0, 1.0, 1.0));
+        r.draw_textured_quad(
+            flip_model,
+            4.0,
+            4.0,
+            vec2(0.0, 0.0),
+            vec2(1.0, 1.0),
+            Vec4::ONE,
+            TextureRef::PrevFrame(&dyn_rgba),
+        )
+        .unwrap();
+        let px = r.pixels_rgba8();
+        let at = |x: usize, y: usize| &px[(y * 16 + x) * 4..(y * 16 + x) * 4 + 4];
+        // x=13 maps to local lx=1 (red), x=10 maps to local lx=4 (blue)
+        assert_eq!(at(13, 3), &[255, 0, 0, 255]);
+        assert_eq!(at(10, 3), &[0, 0, 255, 255]);
+    }
 }

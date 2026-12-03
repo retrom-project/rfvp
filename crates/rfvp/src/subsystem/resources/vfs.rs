@@ -363,6 +363,18 @@ impl VfsFile {
                     .get(&name.to_ascii_lowercase())
                     .and_then(|real| self.entries.get(real))
             })
+            .or_else(|| {
+                for alt in legacy_encoding_equivalents(name) {
+                    if let Some(entry) = self.entries.get(&alt).or_else(|| {
+                        self.lowercase
+                            .get(&alt.to_ascii_lowercase())
+                            .and_then(|real| self.entries.get(real))
+                    }) {
+                        return Some(entry);
+                    }
+                }
+                None
+            })
             .cloned();
         let ent = found
             .ok_or_else(|| anyhow!("file not found in host pack {}: {}", self.folder_name, name))?;
@@ -426,6 +438,9 @@ impl LooseDir {
 
     /// The path on disk of `path` (as the script wrote it, `/`-separated), if the game directory
     /// has it. Names are matched without regard to case, as the original engine on Windows does.
+    /// If exact UTF-8 case-insensitive lookup misses on a non-ASCII name, also check Shift-JIS/GBK
+    /// raw-byte equivalence (handling CN-patched games whose loose filenames preserve original
+    /// codepage bytes decoded under a different locale).
     fn find(&self, path: &str) -> Option<String> {
         let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
         let mut listings = self.listings.lock().ok()?;
@@ -437,7 +452,15 @@ impl LooseDir {
                 .map(|name| (name.to_ascii_lowercase(), name))
                 .collect()
         });
-        let real = listing.get(&name.to_ascii_lowercase())?;
+        let real = listing.get(&name.to_ascii_lowercase()).or_else(|| {
+            if name.is_ascii() {
+                return None;
+            }
+            let candidates = legacy_encoding_equivalents(name);
+            candidates
+                .iter()
+                .find_map(|cand| listing.get(&cand.to_ascii_lowercase()))
+        })?;
         Some(if dir.is_empty() {
             real.clone()
         } else {
@@ -458,6 +481,10 @@ pub struct Vfs {
     loose_files: StableHashMap<String, Vec<u8>>,
     /// The game directory, for assets shipped as loose files.
     loose_dir: Option<LooseDir>,
+    /// When enabled and a valid `patch.bin` pack exists, entries in `patch.bin` override
+    /// matching entries from base `.bin` packs (`graph.bin`, `graph_vis.bin`, etc.),
+    /// while loose files still keep highest precedence.
+    patch_overlay_enabled: bool,
     pub nls: Nls,
 }
 
@@ -467,6 +494,7 @@ impl Default for Vfs {
             files: StableHashMap::default(),
             loose_files: StableHashMap::default(),
             loose_dir: None,
+            patch_overlay_enabled: true,
             nls: Nls::ShiftJIS,
         }
     }
@@ -478,6 +506,11 @@ impl Vfs {
             nls,
             ..Self::default()
         })
+    }
+
+    /// Enable or disable `patch.bin` cross-pack overlay precedence.
+    pub fn set_patch_overlay_enabled(&mut self, enabled: bool) {
+        self.patch_overlay_enabled = enabled;
     }
 
     /// Look for assets in the game directory too. A loose file wins over the same name in a pack,
@@ -568,6 +601,16 @@ impl Vfs {
         let (folder, inner) = key
             .split_once('/')
             .ok_or_else(|| anyhow!("file not found: {}", path))?;
+        if self.patch_overlay_enabled {
+            if let Some(patch) = self.files.get("patch") {
+                if let Ok(stream) = patch.open_stream_with_len(&key) {
+                    return Ok(stream);
+                }
+                if let Ok(stream) = patch.open_stream_with_len(inner) {
+                    return Ok(stream);
+                }
+            }
+        }
         let file = self
             .files
             .get(&folder.to_ascii_lowercase())
@@ -636,6 +679,25 @@ fn normalize_vfs_key(path: &str) -> String {
         .replace('\\', "/")
         .trim_start_matches('/')
         .to_ascii_lowercase()
+}
+
+/// Produce alternative UTF-8 spellings for a non-ASCII filename that represent the same raw
+/// legacy codepage bytes across Shift-JIS and GBK (e.g. a CN-patched archive whose filesystem
+/// entry kept raw Shift-JIS bytes decoded as GBK, or vice versa).
+fn legacy_encoding_equivalents(name: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let pairs = [
+        (Nls::ShiftJIS, Nls::GBK),
+        (Nls::GBK, Nls::ShiftJIS),
+    ];
+    for (src_nls, dst_nls) in pairs {
+        let encoded = crate::text_codec::encode(src_nls, name);
+        let (redecoded, had_errors) = crate::text_codec::decode(dst_nls, &encoded);
+        if !had_errors && redecoded != name && !out.iter().any(|s| s == &redecoded) {
+            out.push(redecoded);
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -826,5 +888,34 @@ mod tests {
         let mut rest = Vec::new();
         stream.read_to_end(&mut rest).unwrap();
         assert_eq!(rest, b"456789");
+    }
+
+    #[test]
+    fn loose_files_match_legacy_codepage_equivalent_names() {
+        let mut vfs = Vfs::new(Nls::GBK).unwrap();
+        // Raw bytes 78 8b d6 8e 7e decode as "x禁止" in Shift-JIS and "x嬛巭" in GBK.
+        vfs.set_loose_dir(Some(dir(&[("graph/x禁止", b"override")])));
+        assert_eq!(vfs.read_file("graph/x嬛巭").unwrap(), b"override");
+        assert_eq!(vfs.read_file("graph/x禁止").unwrap(), b"override");
+    }
+
+    #[test]
+    fn patch_bin_overrides_base_packs_below_loose_files_and_can_be_disabled() {
+        let mut vfs = Vfs::new(Nls::ShiftJIS).unwrap();
+        vfs.add_pack_bytes("graph", pack("title_logo1", b"jp_logo")).unwrap();
+        vfs.add_pack_bytes("graph_vis", pack("ETC_e000b", b"jp_cg")).unwrap();
+        vfs.add_pack_bytes("patch", pack("title_logo1", b"cn_logo")).unwrap();
+
+        assert_eq!(vfs.read_file("graph/title_logo1").unwrap(), b"cn_logo");
+        assert_eq!(vfs.read_file("graph_vis/ETC_e000b").unwrap(), b"jp_cg");
+
+        // Loose files still win over patch.bin.
+        vfs.set_loose_dir(Some(dir(&[("graph/title_logo1", b"loose_logo")])));
+        assert_eq!(vfs.read_file("graph/title_logo1").unwrap(), b"loose_logo");
+
+        // Disabling patch overlay restores base pack reads (when no loose file exists).
+        vfs.set_loose_dir(None);
+        vfs.set_patch_overlay_enabled(false);
+        assert_eq!(vfs.read_file("graph/title_logo1").unwrap(), b"jp_logo");
     }
 }

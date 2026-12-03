@@ -122,38 +122,43 @@ fn normalize_vfs_path(p: &str) -> String {
 fn movie_path_candidates(path: &str) -> Vec<String> {
     let lower = path.to_ascii_lowercase();
 
-    fn replace_ext(p: &str, new_ext: &str) -> String {
-        if let Some(idx) = p.rfind('.') {
-            let mut s = p.to_string();
-            s.replace_range(idx.., &format!(".{new_ext}"));
-            s
-        } else {
-            format!("{p}.{new_ext}")
+    fn split_ext(p: &str) -> Option<(&str, &str)> {
+        let last_slash = p.rfind(['/', '\\']);
+        let dot = p.rfind('.')?;
+        if last_slash.is_some_and(|slash| dot <= slash + 1) || dot == 0 {
+            return None;
+        }
+        Some((&p[..dot], &p[dot + 1..]))
+    }
+
+    let mut out = vec![path.to_string()];
+
+    // Prefer exact path first, then extensionless stem (for early FVP titles storing raw
+    // MPEG-PS files like `movie/01`), then alternative container extensions.
+    if let Some((stem, _ext)) = split_ext(path) {
+        let is_native = lower.ends_with(".wmv")
+            || lower.ends_with(".asf")
+            || lower.ends_with(".mpg")
+            || lower.ends_with(".mpeg")
+            || lower.ends_with(".m2v")
+            || lower.ends_with(".ts")
+            || lower.ends_with(".ps")
+            || lower.ends_with(".vob")
+            || lower.ends_with(".dat");
+        out.push(stem.to_string());
+        if is_native {
+            let mp4 = format!("{stem}.mp4");
+            if mp4 != path {
+                out.push(mp4);
+            }
+        }
+    } else {
+        for ext in ["wmv", "mpg", "mpeg", "mp4"] {
+            out.push(format!("{path}.{ext}"));
         }
     }
 
-    // Prefer native pipelines first, then fall back to `.mp4` as the final failback.
-    // - WMV: `.wmv` / `.asf`
-    // - MPEG-PS/TS / MPEG-1/2 elementary: `.mpg` / `.mpeg` / `.m2v` / `.ts` / `.ps` / `.vob` / `.dat`
-    let is_native = lower.ends_with(".wmv")
-        || lower.ends_with(".asf")
-        || lower.ends_with(".mpg")
-        || lower.ends_with(".mpeg")
-        || lower.ends_with(".m2v")
-        || lower.ends_with(".ts")
-        || lower.ends_with(".ps")
-        || lower.ends_with(".vob")
-        || lower.ends_with(".dat");
-
-    if is_native {
-        let mp4 = replace_ext(path, "mp4");
-        if mp4 != path {
-            return vec![path.to_string(), mp4];
-        }
-        return vec![path.to_string()];
-    }
-
-    vec![path.to_string()]
+    out
 }
 
 pub struct Movie;

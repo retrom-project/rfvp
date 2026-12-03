@@ -160,6 +160,12 @@ pub trait AudioBackend: Send + Sync {
 
     /// Commands for the host, for backends that produce them ([`CommandBackend`]).
     fn drain_commands(&self, _out: &mut Vec<AudioCommand>) {}
+
+    /// Push decoded interleaved f32 movie soundtrack PCM (optional, for inline video playback).
+    fn push_movie_pcm(&self, _sample_rate: u32, _channels: u16, _samples: &[f32]) {}
+
+    /// Stop and clear any active inline movie soundtrack PCM buffer.
+    fn stop_movie_pcm(&self) {}
 }
 
 /// The audio output shared by the BGM and SE players.
@@ -218,6 +224,14 @@ impl AudioManager {
 
     pub fn drain_commands(&self, out: &mut Vec<AudioCommand>) {
         self.backend.drain_commands(out);
+    }
+
+    pub fn push_movie_pcm(&self, sample_rate: u32, channels: u16, samples: &[f32]) {
+        self.backend.push_movie_pcm(sample_rate, channels, samples);
+    }
+
+    pub fn stop_movie_pcm(&self) {
+        self.backend.stop_movie_pcm();
     }
 }
 

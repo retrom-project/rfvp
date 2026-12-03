@@ -35,7 +35,7 @@ pub struct Window {
 }
 
 impl Window {
-    pub(crate) fn new(screen_size: (u32, u32), dpi: f64) -> Self {
+    pub fn new(screen_size: (u32, u32), dpi: f64) -> Self {
         Self {
             width: screen_size.0,
             height: screen_size.1,

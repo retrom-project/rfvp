@@ -1,0 +1,11 @@
+{
+  "name": "rfvp-retrom-host",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test save-store.test.mjs"
+  },
+  "devDependencies": {
+    "esbuild": "0.25.12"
+  }
+}

@@ -77,6 +77,12 @@ pub type SyscallMap = HashMap<usize, Syscall>;
 #[cfg(feature = "no_std")]
 pub type SyscallMap = BTreeMap<usize, Syscall>;
 
+#[cfg(not(feature = "no_std"))]
+pub type StringOverrideMap = HashMap<u32, String>;
+
+#[cfg(feature = "no_std")]
+pub type StringOverrideMap = BTreeMap<u32, String>;
+
 #[cfg_attr(not(feature = "old_school"), derive(Debug, Clone, Default))]
 pub struct Parser {
     #[cfg(not(feature = "old_school"))]
@@ -89,6 +95,7 @@ pub struct Parser {
     window: core::cell::UnsafeCell<FetchWindow>,
     pub nls: Nls,
     pub sys_desc_offset: u32,
+    pub sys_desc_end: u32,
     /// entry point (offset) of the script
     pub entry_point: u32,
     pub non_volatile_global_count: u16,
@@ -101,6 +108,9 @@ pub struct Parser {
     game_title: String,
     pub syscall_count: u16,
     pub syscalls: SyscallMap,
+    /// Optional structural string-overlay table keyed by HCB `PushString` payload offset
+    /// (loaded from standard zlib `patch.dat` overlays without modifying the base `.hcb`).
+    string_overrides: StringOverrideMap,
 }
 
 /// See `Parser::window`.
@@ -167,6 +177,7 @@ impl Parser {
                 buffer,
                 nls,
                 sys_desc_offset: 0,
+                sys_desc_end: 0,
                 entry_point: 0,
                 non_volatile_global_count: 0,
                 volatile_global_count: 0,
@@ -176,6 +187,7 @@ impl Parser {
                 game_title: String::new(),
                 syscall_count: 0,
                 syscalls: SyscallMap::default(),
+                string_overrides: StringOverrideMap::default(),
             };
 
             uefi_parser_stage!("[UEFI] Parser::from_bytes before parser()");
@@ -210,6 +222,7 @@ impl Parser {
             window: core::cell::UnsafeCell::new(FetchWindow { start: 0, len: 0, bytes: [0; 32] }),
             nls,
             sys_desc_offset: 0,
+            sys_desc_end: 0,
             entry_point: 0,
             non_volatile_global_count: 0,
             volatile_global_count: 0,
@@ -355,6 +368,11 @@ impl Parser {
     /// (with null terminator)
     /// then convert it to a UTF-8 string due to the NLS
     pub fn read_cstring(&self, offset: usize, len: usize) -> Result<String> {
+        if let Ok(off_u32) = u32::try_from(offset) {
+            if let Some(overridden) = self.string_overrides.get(&off_u32) {
+                return Ok(overridden.clone());
+            }
+        }
         #[cfg(feature = "old_school")]
         {
             if offset
@@ -399,6 +417,240 @@ impl Parser {
         }
         Ok(s)
     }
+
+    pub fn string_override_count(&self) -> usize {
+        self.string_overrides.len()
+    }
+
+    /// Structurally parse and apply a standard zlib-compressed FVP string-overlay table
+    /// (`patch.dat`: 16-byte header `[u32 version=0, u32 timestamp, u32 uncompressed_len,
+    /// u32 compressed_len]` + zlib stream -> `u32 count` of `(u32 hcb_offset, u16 len, bytes)`).
+    ///
+    /// Validates exact header sizes, decompression bounds, record framing, and that offsets
+    /// target actual `PushString` (`0x0E`) payload addresses inside the loaded `.hcb` before
+    /// activating any overrides.
+    #[cfg(all(feature = "zlib-flate2", not(feature = "old_school")))]
+    pub fn apply_string_patch_dat(&mut self, patch_bytes: &[u8], overlay_nls: Nls) -> Result<usize> {
+        const MAX_UNCOMPRESSED: usize = 64 * 1024 * 1024;
+        if patch_bytes.len() < 16 {
+            return Err(anyhow::anyhow!("patch.dat too short"));
+        }
+        let version = u32::from_le_bytes(patch_bytes[0..4].try_into().unwrap());
+        let uncompressed_len = u32::from_le_bytes(patch_bytes[8..12].try_into().unwrap()) as usize;
+        let compressed_len = u32::from_le_bytes(patch_bytes[12..16].try_into().unwrap()) as usize;
+        if version != 0
+            || compressed_len == 0
+            || 16usize.saturating_add(compressed_len) != patch_bytes.len()
+            || uncompressed_len < 4
+            || uncompressed_len > MAX_UNCOMPRESSED
+        {
+            return Err(anyhow::anyhow!("patch.dat header validation failed"));
+        }
+
+        let mut decoder = flate2::read::ZlibDecoder::new(&patch_bytes[16..]);
+        let mut raw = Vec::with_capacity(uncompressed_len);
+        decoder.read_to_end(&mut raw)?;
+        if raw.len() != uncompressed_len {
+            return Err(anyhow::anyhow!(
+                "patch.dat uncompressed length mismatch: got {}, expected {}",
+                raw.len(),
+                uncompressed_len
+            ));
+        }
+
+        let count = u32::from_le_bytes(raw[0..4].try_into().unwrap()) as usize;
+        if count == 0 || count > 2_000_000 {
+            return Err(anyhow::anyhow!("patch.dat entry count out of range: {count}"));
+        }
+
+        let sys_off = self.sys_desc_offset as usize;
+        let mut cur = 4usize;
+        let mut parsed = StringOverrideMap::with_capacity(count);
+        let mut matched_push_str = 0usize;
+
+        for _ in 0..count {
+            if cur + 6 > raw.len() {
+                return Err(anyhow::anyhow!("patch.dat truncated record header"));
+            }
+            let off = u32::from_le_bytes(raw[cur..cur + 4].try_into().unwrap());
+            let slen = u16::from_le_bytes(raw[cur + 4..cur + 6].try_into().unwrap()) as usize;
+            cur += 6;
+            if cur + slen > raw.len() {
+                return Err(anyhow::anyhow!("patch.dat truncated record payload"));
+            }
+            let payload = &raw[cur..cur + slen];
+            cur += slen;
+
+            let off_usize = off as usize;
+            if off_usize >= 2 && off_usize < sys_off && self.buffer[off_usize - 2] == 0x0e {
+                matched_push_str += 1;
+                let trimmed = payload.split(|&b| b == 0).next().unwrap_or(&[]);
+                let (decoded, _) = crate::text_codec::decode(overlay_nls, trimmed);
+                parsed.insert(off, decoded);
+            }
+        }
+
+        if cur != raw.len() {
+            return Err(anyhow::anyhow!(
+                "patch.dat trailing bytes: parsed {cur} / {}",
+                raw.len()
+            ));
+        }
+        // Require at least 95% of entries to align with actual PushString opcodes in this HCB.
+        if matched_push_str * 100 < count * 95 {
+            return Err(anyhow::anyhow!(
+                "patch.dat offsets do not match HCB ({matched_push_str}/{count})"
+            ));
+        }
+
+        let applied = parsed.len();
+        self.string_overrides = parsed;
+        Ok(applied)
+    }
+}
+
+/// Structurally validate and decompress a zlib-wrapped FVP HCB container (`.pck`:
+/// `[u32_le uncomp_len][u32_le comp_len][zlib stream]`).
+///
+/// Enforces exact container framing (`8 + comp_len == bytes.len()`), zlib header signature,
+/// bounded output size (`<= 64 MiB`), and exact decompressed byte length.
+#[cfg(all(feature = "zlib-flate2", not(feature = "old_school")))]
+pub fn decompress_zlib_hcb_pck(bytes: &[u8]) -> Option<Vec<u8>> {
+    const MAX_HCB_BYTES: usize = 64 * 1024 * 1024;
+    if bytes.len() < 10 {
+        return None;
+    }
+    let uncomp_len = u32::from_le_bytes(bytes[0..4].try_into().ok()?) as usize;
+    let comp_len = u32::from_le_bytes(bytes[4..8].try_into().ok()?) as usize;
+    if uncomp_len < 16
+        || uncomp_len > MAX_HCB_BYTES
+        || comp_len < 2
+        || 8usize.checked_add(comp_len)? != bytes.len()
+    {
+        return None;
+    }
+    // RFC 1950 zlib CMF: compression method low nibble == 8 (deflate) and (CMF*256 + FLG) % 31 == 0.
+    let cmf = bytes[8] as u16;
+    let flg = bytes[9] as u16;
+    if (cmf & 0x0f) != 8 || ((cmf << 8) | flg) % 31 != 0 {
+        return None;
+    }
+    let mut decoder = flate2::read::ZlibDecoder::new(&bytes[8..]).take((uncomp_len + 1) as u64);
+    let mut out = Vec::with_capacity(uncomp_len);
+    decoder.read_to_end(&mut out).ok()?;
+    if out.len() != uncomp_len {
+        return None;
+    }
+    Some(out)
+}
+
+#[cfg(all(test, feature = "zlib-flate2", not(feature = "old_school")))]
+mod patch_dat_tests {
+    use super::*;
+    use std::io::Write;
+
+    fn build_hcb_with_one_string(sjis: &[u8]) -> (Vec<u8>, u32) {
+        let mut code = vec![0u8; 4];
+        let entry = 4u32;
+        code.push(0x0e); // PushString
+        code.push((sjis.len() + 1) as u8);
+        let payload_off = code.len() as u32;
+        code.extend_from_slice(sjis);
+        code.push(0);
+        code.push(0x04); // Ret
+        let sys_off = code.len() as u32;
+        code[0..4].copy_from_slice(&sys_off.to_le_bytes());
+        code.extend_from_slice(&entry.to_le_bytes());
+        code.extend_from_slice(&4u16.to_le_bytes());
+        code.extend_from_slice(&4u16.to_le_bytes());
+        code.push(8u8);
+        code.push(0u8);
+        code.push(2u8);
+        code.extend_from_slice(b"T\0");
+        code.extend_from_slice(&1u16.to_le_bytes());
+        code.push(0u8);
+        code.push(5u8);
+        code.extend_from_slice(b"Nop0\0");
+        code.extend_from_slice(&0u16.to_le_bytes());
+        (code, payload_off)
+    }
+
+    fn build_patch_dat(entries: &[(u32, &[u8])]) -> Vec<u8> {
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+        for (off, bytes) in entries {
+            raw.extend_from_slice(&off.to_le_bytes());
+            raw.extend_from_slice(&((bytes.len() + 1) as u16).to_le_bytes());
+            raw.extend_from_slice(bytes);
+            raw.push(0);
+        }
+        let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        enc.write_all(&raw).unwrap();
+        let compressed = enc.finish().unwrap();
+        let mut out = Vec::with_capacity(16 + compressed.len());
+        out.extend_from_slice(&0u32.to_le_bytes()); // version
+        out.extend_from_slice(&0x6421_609bu32.to_le_bytes()); // timestamp
+        out.extend_from_slice(&(raw.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(compressed.len() as u32).to_le_bytes());
+        out.extend_from_slice(&compressed);
+        out
+    }
+
+    #[test]
+    fn applies_valid_string_patch_dat_and_rejects_mismatched_offsets() {
+        let (sjis, _, _) = encoding_rs::SHIFT_JIS.encode("さくら、もゆ。");
+        let (gbk, _, _) = encoding_rs::GBK.encode("樱花，萌放。");
+        let (hcb, payload_off) = build_hcb_with_one_string(&sjis);
+
+        let mut parser = Parser::from_bytes(hcb, Nls::ShiftJIS).unwrap();
+        assert_eq!(
+            parser.read_cstring(payload_off as usize, sjis.len() + 1).unwrap(),
+            "さくら、もゆ。"
+        );
+
+        let bad_patch = build_patch_dat(&[(payload_off + 1, &gbk)]);
+        assert!(parser.apply_string_patch_dat(&bad_patch, Nls::GBK).is_err());
+        assert_eq!(parser.string_override_count(), 0);
+
+        let good_patch = build_patch_dat(&[(payload_off, &gbk)]);
+        assert_eq!(parser.apply_string_patch_dat(&good_patch, Nls::GBK).unwrap(), 1);
+        assert_eq!(
+            parser.read_cstring(payload_off as usize, sjis.len() + 1).unwrap(),
+            "樱花，萌放。"
+        );
+    }
+
+    #[test]
+    fn decompress_zlib_hcb_pck_roundtrip_and_rejects_corrupt() {
+        let (gbk, _, _) = encoding_rs::GBK.encode("星辰恋曲的白色永恒测试");
+        let (hcb, _) = build_hcb_with_one_string(&gbk);
+        let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        enc.write_all(&hcb).unwrap();
+        let comp = enc.finish().unwrap();
+
+        let mut pck = Vec::with_capacity(8 + comp.len());
+        pck.extend_from_slice(&(hcb.len() as u32).to_le_bytes());
+        pck.extend_from_slice(&(comp.len() as u32).to_le_bytes());
+        pck.extend_from_slice(&comp);
+
+        assert_eq!(decompress_zlib_hcb_pck(&pck).unwrap(), hcb);
+
+        // Wrong uncompressed length rejected.
+        let mut bad_uncomp = pck.clone();
+        bad_uncomp[0..4].copy_from_slice(&((hcb.len() + 1) as u32).to_le_bytes());
+        assert!(decompress_zlib_hcb_pck(&bad_uncomp).is_none());
+
+        // Trailing bytes / mismatched comp_len rejected.
+        let mut trailing = pck.clone();
+        trailing.push(0);
+        assert!(decompress_zlib_hcb_pck(&trailing).is_none());
+
+        // Non-zlib payload rejected.
+        assert!(decompress_zlib_hcb_pck(b"not a pck container at all").is_none());
+    }
+}
+
+impl Parser {
 
     fn parser(&mut self) -> Result<()> {
         uefi_parser_stage!("[UEFI] Parser::parser entered");
@@ -466,6 +718,8 @@ impl Parser {
         }
 
         self.custom_syscall_count = self.read_u16(off)?;
+        off += size_of::<u16>();
+        self.sys_desc_end = off as u32;
         uefi_parser_stage!(
             "[UEFI] Parser::parser custom_syscall_count={}",
             self.custom_syscall_count
@@ -478,7 +732,19 @@ impl Parser {
     }
 
     pub fn is_code_area(&self, addr: u32) -> bool {
-        addr >= 4 && addr < self.sys_desc_offset
+        if addr < 4 {
+            return false;
+        }
+        if addr < self.sys_desc_offset {
+            return true;
+        }
+        #[cfg(not(feature = "old_school"))]
+        let total_len = self.buffer.len();
+        #[cfg(feature = "old_school")]
+        let total_len = self.source.len();
+        self.sys_desc_end > self.sys_desc_offset
+            && addr >= self.sys_desc_end
+            && (addr as usize) < total_len
     }
 
     pub fn get_syscall(&self, id: u16) -> Option<&Syscall> {
