@@ -16,6 +16,7 @@ export async function create(options) {
   let worker, audio, disposeInput, closing;
   let stopped = false, readyState = false, nextId = 0, frames = 0;
   let status = {progress: false, revision: "0", changed: false};
+  let acknowledgedRevision = null;
   const pending = new Map();
   const recentPrefetch = new Map();
   let inFlightPrefetch = 0;
@@ -164,7 +165,7 @@ export async function create(options) {
           status = {
             progress: message.progress,
             revision: message.revision,
-            changed: message.changed,
+            changed: Boolean(message.changed) && message.revision !== acknowledgedRevision,
           };
           if (message.type === "started") {
             pending.get(0)?.resolve();
@@ -218,7 +219,13 @@ export async function create(options) {
       frames: () => frames,
       status: () => status,
       export: () => command("export"),
-      acknowledge: revision => notify("acknowledge", {revision}),
+      acknowledge: revision => {
+        acknowledgedRevision = revision;
+        if (status.revision === revision) {
+          status = {...status, changed: false};
+        }
+        notify("acknowledge", {revision});
+      },
       screenshot: async () => {
         const result = await command("screenshot");
         if (result && result.kind === "rgba") {

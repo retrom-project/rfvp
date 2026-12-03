@@ -18,11 +18,14 @@ use core::fmt;
 
 use anyhow::{anyhow, bail, Result};
 
-use crate::host_api::{RfvpStorage, WallTime};
+use crate::host_api::{RfvpStorage, RfvpWriteKind, WallTime};
 use crate::script::parser::Nls;
 use crate::subsystem::resources::thread_manager::ThreadManagerSnapshotV1;
 
 const SLOT_COUNT: usize = 1000;
+/// Reserved engine-internal slot written automatically by FVP scripts on exit / return-to-title
+/// ("auto-continue" snapshot) via `SaveWrite(905)`, never selected manually by the player.
+pub const AUTO_CONTINUE_SLOT: u32 = 905;
 /// Directory of the slot files, relative to the game's directory.
 const SAVE_DIR: &str = "save";
 /// The most a slot header can take: the date, then three strings of up to 64 KiB each.
@@ -203,6 +206,9 @@ pub struct SaveManager {
     /// When true, bypass any cached `local_saved_bytes` and capture a fresh thumbnail + VM state
     /// directly for `current_save_slot` (used by direct-slot `SaveCreate(3, slot)` and `SaveQuick`).
     force_fresh_capture: bool,
+    /// True when the pending save write originates from an explicit player save action
+    /// (Standard Save or Quick Save) rather than an engine-internal/automatic snapshot.
+    save_write_is_user_save: bool,
     /// Prepared save bytes (header + thumbnail + optional state chunk) for SaveWrite.
     local_saved_bytes: Option<Box<[u8]>>,
     storage: Option<StorageHandle>,
@@ -238,6 +244,7 @@ impl SaveManager {
             pending_vm_snapshot: None,
             need_save_prepare: false,
             force_fresh_capture: false,
+            save_write_is_user_save: false,
             local_saved_bytes: None,
             storage: None,
             present: vec![false; SLOT_COUNT],
@@ -315,6 +322,18 @@ impl SaveManager {
         self.should_load
     }
 
+    pub fn is_pending_save_user_initiated(&self) -> bool {
+        self.save_requested && self.save_write_is_user_save
+    }
+
+    /// Request writing a prepared (or fallback-captured) save payload to `slot`, explicitly
+    /// classifying whether the write is a player-initiated save point.
+    pub fn request_save_write(&mut self, slot: u32, is_user_save: bool) {
+        self.save_requested = true;
+        self.current_save_slot = slot;
+        self.save_write_is_user_save = is_user_save;
+    }
+
     pub fn wants_vm_snapshot_capture(&self) -> bool {
         (self.need_save_prepare && self.local_saved_bytes.is_none())
             || (self.save_requested
@@ -336,8 +355,7 @@ impl SaveManager {
 
     pub fn asynchronously_save(&mut self, slot: u32) {
         // mark the save status as dirty and perform the 'delayed' save
-        self.current_save_slot = slot;
-        self.save_requested = true;
+        self.request_save_write(slot, slot != AUTO_CONTINUE_SLOT);
     }
 
     /// The path a slot file exists at, if it does.
@@ -466,8 +484,13 @@ impl SaveManager {
                 .read(&from)
                 .map_err(|err| anyhow!("read {from}: {err:?}"))?;
             let to = SaveItem::get_save_path(dst);
+            let kind = if storage.is_ephemeral(&from) {
+                RfvpWriteKind::Ephemeral
+            } else {
+                RfvpWriteKind::GlobalOrMetadata
+            };
             storage
-                .write(&to, &bytes)
+                .write_with_kind(&to, &bytes, kind)
                 .map_err(|err| anyhow!("write {to}: {err:?}"))?;
         }
         self.slots[dst as usize] = Some(item);
@@ -611,9 +634,15 @@ impl SaveManager {
     /// Request a fresh live capture directly into `slot` (e.g. `SaveCreate(3, slot)` or
     /// `SaveQuick(slot)`) without overwriting or reusing cached `local_saved_bytes`.
     pub fn request_direct_save_write(&mut self, slot: u32) {
+        self.request_direct_save_write_with_kind(slot, false);
+    }
+
+    /// Request a fresh live capture directly into `slot` with explicit player-save classification.
+    pub fn request_direct_save_write_with_kind(&mut self, slot: u32, is_user_save: bool) {
         self.save_requested = true;
         self.savedata_prepared = false;
         self.force_fresh_capture = true;
+        self.save_write_is_user_save = is_user_save;
         self.current_save_slot = slot;
     }
 
@@ -696,10 +725,15 @@ impl SaveManager {
     /// Write `bytes` to the file of the current slot and refresh the cache for it.
     fn write_current_slot(&mut self, bytes: &[u8], nls: Nls) -> Result<()> {
         let slot = self.current_save_slot;
+        let kind = if self.save_write_is_user_save {
+            RfvpWriteKind::UserSave
+        } else {
+            RfvpWriteKind::Ephemeral
+        };
         if let Some(storage) = self.storage() {
             let path = SaveItem::get_save_path(slot);
             storage
-                .write(&path, bytes)
+                .write_with_kind(&path, bytes, kind)
                 .map_err(|err| anyhow!("write {path}: {err:?}"))?;
         }
         if let Ok(item) = SaveItem::load_from_mem(bytes, nls) {
@@ -781,6 +815,7 @@ impl SaveManager {
         self.save_requested = false;
         self.savedata_prepared = false;
         self.force_fresh_capture = false;
+        self.save_write_is_user_save = false;
         self.current_save_slot = u32::MAX;
     }
 

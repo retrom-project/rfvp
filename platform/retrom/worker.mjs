@@ -48,8 +48,8 @@ globalThis.rfvpPrefetchRanges = (fileIds, offsets, lengths) => {
   post({type: "prefetch", ranges});
 };
 
-globalThis.rfvpSaveWrite = (path, bytes) => {
-  store.write(path, bytes);
+globalThis.rfvpSaveWrite = (path, bytes, isUserSave = false) => {
+  store.write(path, bytes, Boolean(isUserSave));
   post({type: "status", ...store.status(), frames});
 };
 
@@ -137,7 +137,7 @@ function stepFrame(now) {
     if (code !== 0) {
       engine.flush_global_save();
       stopped = true;
-      post({type: "status", ...store.status(Date.now(), true), frames});
+      post({type: "status", ...store.status(), frames});
       post({type: "exit"});
       return;
     }
@@ -268,7 +268,7 @@ globalThis.onmessage = async event => {
         clearTimeout(timer);
         engine?.pause();
         engine?.flush_global_save();
-        post({type: "status", ...store.status(Date.now(), true), frames});
+        post({type: "status", ...store.status(), frames});
         break;
       case "resume":
         if (!stopped && paused) {

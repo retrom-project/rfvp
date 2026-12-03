@@ -521,13 +521,17 @@ impl RfvpSession {
             .save_manager_mut()
             .set_wall_time(Some(current_wall_time()));
         // 1. Commit already-prepared local_saved if SaveWrite(slot) arrived.
+        if self.game_data.save_manager().is_pending_save_user_initiated()
+            && self.game_data.save_manager().has_local_saved()
+        {
+            self.flush_global_save();
+        }
         if let Ok(true) = self
             .game_data
             .save_manager_mut()
             .try_commit_local_savedata(nls)
         {
             self.game_data.save_manager_mut().consume_save_write_result();
-            self.flush_global_save();
         }
 
         // 2. Capture frame thumbnail + VM state if SaveCreate(3) or fallback SaveWrite requested it.
@@ -557,15 +561,20 @@ impl RfvpSession {
                     &thumb_rgba,
                     Some(&state_snap),
                 );
+                if self.game_data.save_manager().is_pending_save_user_initiated() {
+                    self.flush_global_save();
+                }
                 if let Ok(true) = self
                     .game_data
                     .save_manager_mut()
                     .try_commit_local_savedata(nls)
                 {
                     self.game_data.save_manager_mut().consume_save_write_result();
-                    self.flush_global_save();
                 }
             } else {
+                if self.game_data.save_manager().is_pending_save_user_initiated() {
+                    self.flush_global_save();
+                }
                 if self
                     .game_data
                     .save_manager_mut()
@@ -573,7 +582,6 @@ impl RfvpSession {
                     .is_ok()
                 {
                     self.game_data.save_manager_mut().consume_save_write_result();
-                    self.flush_global_save();
                 }
             }
         }
@@ -1305,5 +1313,145 @@ mod tests {
         // Disabled text_processor or mismatched source/target lengths are rejected.
         assert!(parse_uif_config(br#"{"text_processor":{"enable":false,"rules":[{"type":"replace_chars","source_chars":"a","target_chars":"b"}]}}"#).is_none());
         assert!(parse_uif_config(br#"{"text_processor":{"enable":true,"rules":[{"type":"replace_chars","source_chars":"ab","target_chars":"c"}]}}"#).is_none());
+    }
+
+    #[test]
+    fn internal_and_auto_save_writes_stay_ephemeral_while_explicit_user_saves_persist() {
+        use rfvp::host_api::RfvpStorage;
+        use rfvp::script::Variant;
+        use rfvp::subsystem::components::syscalls::legacy::{quick_copy, save_quick};
+        use rfvp::subsystem::components::syscalls::saveload::{
+            save_create, save_data, save_write,
+        };
+        use rfvp::subsystem::global_savedata::save_global_savedata_v1;
+        use std::sync::Mutex;
+
+        let writes: Arc<Mutex<Vec<(String, bool)>>> = Arc::new(Mutex::new(Vec::new()));
+        let removes: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let writes_cb = writes.clone();
+        let removes_cb = removes.clone();
+        let overlay = Arc::new(SaveOverlayStorage::new_with_hooks(
+            vec![],
+            Some(Arc::new(move |path, _bytes, is_user_save| {
+                writes_cb.lock().unwrap().push((path.to_string(), is_user_save));
+            })),
+            Some(Arc::new(move |path| {
+                removes_cb.lock().unwrap().push(path.to_string());
+            })),
+        ));
+
+        let mut gd = GameData::default();
+        gd.set_nls(Nls::UTF8);
+        gd.save_manager_mut().set_storage(Some(overlay.clone()));
+        gd.save_manager_mut().set_thumb_size(4, 4);
+
+        let vm = VmRunner::new(ThreadManager::new());
+        let thumb: Vec<u8> = [64u8, 128, 192, 255].repeat(16);
+
+        let flush_pending = |gd: &mut GameData| {
+            let nls = gd.get_nls();
+            if let Ok(true) = gd.save_manager_mut().try_commit_local_savedata(nls) {
+                gd.save_manager_mut().consume_save_write_result();
+            }
+            if let Some((slot, w, h)) = gd.save_manager().pending_save_capture() {
+                let vm_snap = vm.thread_manager().capture_snapshot_v1();
+                gd.save_manager_mut().set_pending_vm_snapshot(vm_snap);
+                let state = SaveStateSnapshotV1::capture(gd);
+                if slot == u32::MAX {
+                    gd.save_manager_mut()
+                        .finalize_local_savedata_prepare(nls, w, h, &thumb, Some(&state))
+                        .unwrap();
+                    if let Ok(true) = gd.save_manager_mut().try_commit_local_savedata(nls) {
+                        gd.save_manager_mut().consume_save_write_result();
+                    }
+                } else {
+                    gd.save_manager_mut()
+                        .finalize_save_write(nls, w, h, &thumb, Some(&state))
+                        .unwrap();
+                    gd.save_manager_mut().consume_save_write_result();
+                }
+            }
+        };
+
+        // 1. Engine-internal boot (901), title (906), undo (904 -> copy 903), temp menu (800),
+        //    and rotating auto-save (240) via SaveCreate(3, slot) stay strictly RAM-only.
+        for slot in [901, 906, 904, 800, 240] {
+            save_create(&mut gd, &Variant::Int(3), &Variant::Int(slot)).unwrap();
+            flush_pending(&mut gd);
+            assert!(
+                overlay.exists(&format!("save/rfvp_s{slot:03}.bin")),
+                "ephemeral slot {slot} must remain readable in-session"
+            );
+            assert!(overlay.is_ephemeral(&format!("save/rfvp_s{slot:03}.bin")));
+        }
+        // Internal undo copy 904 -> 903 and exit scratch deletes 903/904 stay ephemeral.
+        save_data(&mut gd, &Variant::Int(3), &Variant::Int(904), &Variant::Int(903)).unwrap();
+        assert!(overlay.exists("save/rfvp_s903.bin"));
+        assert!(overlay.is_ephemeral("save/rfvp_s903.bin"));
+        save_data(&mut gd, &Variant::Int(2), &Variant::Int(903), &Variant::Nil).unwrap();
+        save_data(&mut gd, &Variant::Int(2), &Variant::Int(904), &Variant::Nil).unwrap();
+
+        // 2. Opening the Save menu and cancelling (SaveCreate(3, nil) without SaveWrite) writes nothing.
+        save_create(&mut gd, &Variant::Int(3), &Variant::Nil).unwrap();
+        flush_pending(&mut gd);
+
+        // 3. Automatic exit / return-to-title continue snapshot SaveWrite(905) stays ephemeral.
+        save_write(&mut gd, &Variant::Int(905)).unwrap();
+        flush_pending(&mut gd);
+        assert!(overlay.exists("save/rfvp_s905.bin"));
+        assert!(overlay.is_ephemeral("save/rfvp_s905.bin"));
+
+        // 4. Legacy undo/redo ring buffer SaveQuick(1) + QuickCopy(1, 2) stays ephemeral.
+        save_quick(&mut gd, &Variant::Int(1)).unwrap();
+        flush_pending(&mut gd);
+        quick_copy(&mut gd, &Variant::Int(1), &Variant::Int(2)).unwrap();
+        assert!(overlay.is_ephemeral("save/rfvp_s901.bin"));
+        assert!(overlay.is_ephemeral("save/rfvp_s902.bin"));
+
+        assert!(
+            writes.lock().unwrap().is_empty(),
+            "no host persistence writes should occur for internal/auto/menu-cancel operations: {:?}",
+            *writes.lock().unwrap()
+        );
+        assert!(
+            removes.lock().unwrap().is_empty(),
+            "ephemeral deletes must not trigger host removals: {:?}",
+            *removes.lock().unwrap()
+        );
+
+        // 5. Global/settings save forwards to host with is_user_save = false.
+        save_global_savedata_v1(&gd).unwrap();
+        assert_eq!(
+            *writes.lock().unwrap(),
+            vec![("save/rfvp_global.bin".to_string(), false)]
+        );
+        writes.lock().unwrap().clear();
+
+        // 6. Explicit user Standard Save (`SaveWrite(0)`) and Quick Save (`SaveWrite(902)`)
+        //    both forward with is_user_save = true.
+        save_create(&mut gd, &Variant::Int(3), &Variant::Nil).unwrap();
+        flush_pending(&mut gd);
+        save_write(&mut gd, &Variant::Int(0)).unwrap();
+        flush_pending(&mut gd);
+        save_write(&mut gd, &Variant::Int(902)).unwrap();
+        flush_pending(&mut gd);
+
+        // 7. Explicit Legacy Quick Save (`SaveQuick(Nil)`) and Legacy SaveFile modal commit
+        //    both forward with is_user_save = true.
+        save_quick(&mut gd, &Variant::Nil).unwrap();
+        flush_pending(&mut gd);
+        gd.save_manager_mut()
+            .request_direct_save_write_with_kind(1, true);
+        flush_pending(&mut gd);
+
+        assert_eq!(
+            *writes.lock().unwrap(),
+            vec![
+                ("save/rfvp_s000.bin".to_string(), true),
+                ("save/rfvp_s902.bin".to_string(), true),
+                ("save/rfvp_s900.bin".to_string(), true),
+                ("save/rfvp_s001.bin".to_string(), true),
+            ]
+        );
     }
 }

@@ -9,7 +9,10 @@ use alloc::{
 use anyhow::Result;
 
 use crate::subsystem::world::GameData;
-use crate::{script::Variant, subsystem::resources::save_manager::SaveDataFunction};
+use crate::{
+    script::Variant,
+    subsystem::resources::save_manager::{SaveDataFunction, AUTO_CONTINUE_SLOT},
+};
 
 use super::{get_var, Syscaller};
 
@@ -63,7 +66,9 @@ pub fn save_create(game_data: &mut GameData, fnid: &Variant, value: &Variant) ->
             if let Variant::Int(slot) = value {
                 let slot = *slot as u32;
                 if (0..1000).contains(&slot) {
-                    game_data.save_manager.request_direct_save_write(slot);
+                    game_data
+                        .save_manager
+                        .request_direct_save_write_with_kind(slot, false);
                 } else {
                     game_data.save_manager.request_prepare_local_savedata();
                 }
@@ -334,8 +339,10 @@ pub fn save_write(game_data: &mut GameData, slot: &Variant) -> Result<Variant> {
         game_data.thread_wrapper.should_break();
     }
 
-    game_data.save_manager.set_savedata_requested(true);
-    game_data.save_manager.set_current_save_slot(slot as u32);
+    let slot = slot as u32;
+    game_data
+        .save_manager
+        .request_save_write(slot, slot != AUTO_CONTINUE_SLOT);
 
     Ok(Variant::Nil)
 }

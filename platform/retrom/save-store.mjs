@@ -1,7 +1,6 @@
 // Retrom additions: MPL-2.0. Host owns persistence and user isolation.
 export const maximum = 128 * 1024 * 1024;
 export const progressPattern = /(?:^|\/)(?:rfvp_s|s)\d+\.bin$/u;
-export const systemSyncDelayMs = 30_000;
 
 export function savePath(path) {
   if (
@@ -34,7 +33,8 @@ export class SaveStore {
     this.savePoint = 0;
     this.acknowledgedSavePoint = 0;
     this.capturedSavePoint = 0;
-    this.changedAt = 0;
+    this.exportedSavePoints = new Map();
+    this.hasUserSave = false;
     if (!snapshot) return;
     if (
       snapshot.format !== "rfvp-save-files" ||
@@ -56,6 +56,9 @@ export class SaveStore {
       }
       this.files.set(path, bytes);
       this.encoded.set(path, entry.data);
+      if (progressPattern.test(path) && bytes.length > 64) {
+        this.hasUserSave = true;
+      }
     }
     this.check();
   }
@@ -68,7 +71,7 @@ export class SaveStore {
     }
   }
 
-  write(path, bytes) {
+  write(path, bytes, isUserSave = false) {
     path = savePath(path);
     const previous = this.files.get(path);
     const copy = bytes.slice();
@@ -88,10 +91,8 @@ export class SaveStore {
     }
     this.encoded.delete(path);
     this.revision += 1;
-    if (!this.changedAt) {
-      this.changedAt = Date.now();
-    }
-    if (progressPattern.test(path) && copy.length > 64) {
+    if (isUserSave && progressPattern.test(path) && copy.length > 64) {
+      this.hasUserSave = true;
       this.savePoint += 1;
     }
   }
@@ -101,31 +102,31 @@ export class SaveStore {
     if (this.files.delete(normalized)) {
       this.encoded.delete(normalized);
       this.revision += 1;
-      if (!this.changedAt) {
-        this.changedAt = Date.now();
-      }
     }
   }
 
-  status(now = Date.now(), immediate = false) {
-    const progress = [...this.files].some(
-      ([path, bytes]) => progressPattern.test(path) && bytes.length > 64,
-    );
-    const dirty = this.revision !== this.acknowledged;
+  status() {
+    const progress =
+      this.hasUserSave &&
+      [...this.files].some(
+        ([path, bytes]) => progressPattern.test(path) && bytes.length > 64,
+      );
     const hasNewSavePoint = this.savePoint !== this.acknowledgedSavePoint;
-    const systemReady = this.changedAt > 0 && now - this.changedAt >= systemSyncDelayMs;
     return {
       progress,
       revision: String(this.revision),
-      changed: dirty && (immediate || hasNewSavePoint || systemReady),
+      changed: progress && hasNewSavePoint,
     };
   }
 
   acknowledge(revision) {
+    const exportedPoint = this.exportedSavePoints.get(revision);
+    if (exportedPoint !== undefined && exportedPoint > this.acknowledgedSavePoint) {
+      this.acknowledgedSavePoint = exportedPoint;
+    }
     if (String(this.revision) === revision) {
       this.acknowledged = this.revision;
       this.acknowledgedSavePoint = this.savePoint;
-      this.changedAt = 0;
     }
   }
 
@@ -158,11 +159,16 @@ export class SaveStore {
       scope: this.scope,
       files,
     };
+    const revision = String(this.revision);
+    this.exportedSavePoints.set(revision, this.savePoint);
+    if (this.exportedSavePoints.size > 32) {
+      this.exportedSavePoints.delete(this.exportedSavePoints.keys().next().value);
+    }
     const unchanged = this.savePoint === this.capturedSavePoint;
     this.capturedSavePoint = this.savePoint;
     return {
       snapshot,
-      revision: String(this.revision),
+      revision,
       ...(unchanged ? {screenshot: "UNCHANGED"} : {}),
     };
   }

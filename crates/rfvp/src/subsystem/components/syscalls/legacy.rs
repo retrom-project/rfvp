@@ -520,7 +520,11 @@ pub fn save_quick(game_data: &mut GameData, slot: &Variant) -> Result<Variant> {
     };
     // Legacy SaveQuick saves live state directly without a prior SaveCreate(3, nil);
     // always force a fresh capture so stale cached `local_saved` is never written.
-    game_data.save_manager.request_direct_save_write(slot);
+    // `SaveQuick(nil | 0)` (`LEGACY_QUICK_SLOT_BASE`) is the player's explicit Quick Save;
+    // slots 1..=3 (`901..=903`) are automatic undo/redo ring-buffer snapshots.
+    game_data
+        .save_manager
+        .request_direct_save_write_with_kind(slot, slot == LEGACY_QUICK_SLOT_BASE);
     game_data.thread_wrapper.should_break();
     Ok(Variant::Nil)
 }

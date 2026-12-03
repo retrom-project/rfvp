@@ -1,11 +1,11 @@
 //! On-demand Range Content I/O storage, generic HCB/BCH script & encoding discovery,
 //! and writable native save overlay bridged to the Worker SaveStore.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{anyhow, bail, Result};
-use rfvp::host_api::{RfvpError, RfvpFile, RfvpResult, RfvpStorage};
+use rfvp::host_api::{RfvpError, RfvpFile, RfvpResult, RfvpStorage, RfvpWriteKind};
 use rfvp::script::parser::{Nls, Parser};
 
 #[cfg(target_arch = "wasm32")]
@@ -21,7 +21,7 @@ extern "C" {
     fn js_prefetch_ranges(file_ids: &[u32], offsets: &[f64], lengths: &[u32]);
 
     #[wasm_bindgen(js_name = rfvpSaveWrite)]
-    fn js_save_write(path: &str, bytes: &[u8]);
+    fn js_save_write(path: &str, bytes: &[u8], is_user_save: bool);
 
     #[wasm_bindgen(js_name = rfvpSaveRemove)]
     fn js_save_remove(path: &str);
@@ -36,7 +36,7 @@ fn js_read_at(_file_id: u32, _offset: f64, _out: &mut [u8]) -> Result<u32, Strin
 fn js_prefetch_ranges(_file_ids: &[u32], _offsets: &[f64], _lengths: &[u32]) {}
 
 #[cfg(not(target_arch = "wasm32"))]
-fn js_save_write(_path: &str, _bytes: &[u8]) {}
+fn js_save_write(_path: &str, _bytes: &[u8], _is_user_save: bool) {}
 
 #[cfg(not(target_arch = "wasm32"))]
 fn js_save_remove(_path: &str) {}
@@ -423,46 +423,63 @@ impl RfvpStorage for RemoteStorage {
     }
 }
 
+struct SaveOverlayState {
+    files: BTreeMap<String, Vec<u8>>,
+    persisted: HashSet<String>,
+    ephemeral: HashSet<String>,
+}
+
 /// Writable in-memory save storage synchronized to the Worker's SaveStore (`GAME_SAVE`).
+///
+/// Ephemeral engine-internal snapshots (`RfvpWriteKind::Ephemeral`) stay strictly in-RAM for
+/// in-session operations (`Load(906)` Return-to-Title, Undo buffers, auto-save scratch) without
+/// forwarding to the Worker `SaveStore` or triggering host save screenshots/uploads.
 pub struct SaveOverlayStorage {
-    files: Mutex<BTreeMap<String, Vec<u8>>>,
-    on_write: Option<Arc<dyn Fn(&str, &[u8]) + Send + Sync>>,
+    state: Mutex<SaveOverlayState>,
+    on_write: Option<Arc<dyn Fn(&str, &[u8], bool) + Send + Sync>>,
     on_remove: Option<Arc<dyn Fn(&str) + Send + Sync>>,
 }
 
 impl SaveOverlayStorage {
     pub fn new_wasm(initial: Vec<(String, Vec<u8>)>) -> Self {
-        let mut map = BTreeMap::new();
-        for (path, bytes) in initial {
-            let key = normalize_key(&path);
-            if !key.is_empty() {
-                map.insert(key, bytes);
-            }
-        }
-        Self {
-            files: Mutex::new(map),
-            on_write: Some(Arc::new(|p, b| js_save_write(p, b))),
-            on_remove: Some(Arc::new(|p| js_save_remove(p))),
-        }
+        Self::new_with_hooks(
+            initial,
+            Some(Arc::new(|p, b, is_user_save| js_save_write(p, b, is_user_save))),
+            Some(Arc::new(|p| js_save_remove(p))),
+        )
     }
 
     pub fn new_memory(initial: Vec<(String, Vec<u8>)>) -> Self {
-        let mut map = BTreeMap::new();
+        Self::new_with_hooks(initial, None, None)
+    }
+
+    pub fn new_with_hooks(
+        initial: Vec<(String, Vec<u8>)>,
+        on_write: Option<Arc<dyn Fn(&str, &[u8], bool) + Send + Sync>>,
+        on_remove: Option<Arc<dyn Fn(&str) + Send + Sync>>,
+    ) -> Self {
+        let mut files = BTreeMap::new();
+        let mut persisted = HashSet::new();
         for (path, bytes) in initial {
             let key = normalize_key(&path);
             if !key.is_empty() {
-                map.insert(key, bytes);
+                persisted.insert(key.clone());
+                files.insert(key, bytes);
             }
         }
         Self {
-            files: Mutex::new(map),
-            on_write: None,
-            on_remove: None,
+            state: Mutex::new(SaveOverlayState {
+                files,
+                persisted,
+                ephemeral: HashSet::new(),
+            }),
+            on_write,
+            on_remove,
         }
     }
 
     pub fn snapshot(&self) -> BTreeMap<String, Vec<u8>> {
-        self.files.lock().unwrap().clone()
+        self.state.lock().unwrap().files.clone()
     }
 }
 
@@ -491,9 +508,10 @@ impl RfvpFile for MemorySliceFile {
 impl RfvpStorage for SaveOverlayStorage {
     fn read(&self, path: &str) -> RfvpResult<Vec<u8>> {
         let key = normalize_key(path);
-        self.files
+        self.state
             .lock()
             .unwrap()
+            .files
             .get(&key)
             .cloned()
             .ok_or(RfvpError::NotFound)
@@ -501,25 +519,65 @@ impl RfvpStorage for SaveOverlayStorage {
 
     fn write(&self, path: &str, bytes: &[u8]) -> RfvpResult<()> {
         let key = normalize_key(path);
+        let kind = if key == "save/rfvp_global.bin" {
+            RfvpWriteKind::GlobalOrMetadata
+        } else {
+            RfvpWriteKind::UserSave
+        };
+        self.write_with_kind(path, bytes, kind)
+    }
+
+    fn write_with_kind(&self, path: &str, bytes: &[u8], kind: RfvpWriteKind) -> RfvpResult<()> {
+        let key = normalize_key(path);
         if key.is_empty() {
             return Err(RfvpError::InvalidArgument);
         }
-        self.files.lock().unwrap().insert(key.clone(), bytes.to_vec());
-        if let Some(cb) = &self.on_write {
-            cb(&key, bytes);
+        let forward = {
+            let mut st = self.state.lock().unwrap();
+            st.files.insert(key.clone(), bytes.to_vec());
+            match kind {
+                RfvpWriteKind::Ephemeral => {
+                    st.ephemeral.insert(key.clone());
+                    None
+                }
+                RfvpWriteKind::GlobalOrMetadata => {
+                    st.ephemeral.remove(&key);
+                    st.persisted.insert(key.clone());
+                    Some(false)
+                }
+                RfvpWriteKind::UserSave => {
+                    st.ephemeral.remove(&key);
+                    st.persisted.insert(key.clone());
+                    Some(true)
+                }
+            }
+        };
+        if let (Some(is_user_save), Some(cb)) = (forward, &self.on_write) {
+            cb(&key, bytes, is_user_save);
         }
         Ok(())
     }
 
+    fn is_ephemeral(&self, path: &str) -> bool {
+        let key = normalize_key(path);
+        self.state.lock().unwrap().ephemeral.contains(&key)
+    }
+
     fn exists(&self, path: &str) -> bool {
         let key = normalize_key(path);
-        self.files.lock().unwrap().contains_key(&key)
+        self.state.lock().unwrap().files.contains_key(&key)
     }
 
     fn remove(&self, path: &str) -> RfvpResult<()> {
         let key = normalize_key(path);
-        let removed = self.files.lock().unwrap().remove(&key).is_some();
-        if removed {
+        let should_forward = {
+            let mut st = self.state.lock().unwrap();
+            let removed = st.files.remove(&key).is_some();
+            let was_ephemeral = st.ephemeral.remove(&key);
+            let was_persisted = st.persisted.remove(&key);
+            removed && !was_ephemeral && was_persisted
+        };
+        if should_forward {
             if let Some(cb) = &self.on_remove {
                 cb(&key);
             }
@@ -529,9 +587,9 @@ impl RfvpStorage for SaveOverlayStorage {
 
     fn list(&self, dir: &str) -> RfvpResult<Vec<String>> {
         let dir_key = normalize_key(dir);
-        let guard = self.files.lock().unwrap();
+        let guard = self.state.lock().unwrap();
         let mut out = Vec::new();
-        for key in guard.keys() {
+        for key in guard.files.keys() {
             let rest = if dir_key.is_empty() {
                 key.as_str()
             } else {

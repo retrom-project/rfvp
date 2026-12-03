@@ -272,7 +272,8 @@ impl LegacySaveLoadModal {
     fn commit(&mut self, gd: &mut GameData) {
         let slot = self.current_slot();
         if self.is_save {
-            gd.save_manager_mut().request_direct_save_write(slot);
+            gd.save_manager_mut()
+                .request_direct_save_write_with_kind(slot, true);
         } else if gd.save_manager().test_save_slot(slot) {
             gd.save_manager_mut().request_load(slot);
         } else {
