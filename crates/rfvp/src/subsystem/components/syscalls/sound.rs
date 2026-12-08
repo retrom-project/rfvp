@@ -34,21 +34,24 @@ pub fn audio_load(game_data: &mut GameData, channel: &Variant, path: &Variant) -
         Variant::String(path) | Variant::ConstString(path, _) => {
             let path = path.clone();
             let (vfs, bgm_player) = (&game_data.vfs, &mut game_data.bgm_player);
-            if let Err(e) = bgm_player.load_named(channel, path.clone(), vfs) {
-                log::error!("audio_load: {:?}", e);
+            match bgm_player.load_named(channel, path, vfs) {
+                Ok(()) => Ok(Variant::True),
+                Err(e) => {
+                    log::error!("audio_load: {:?}", e);
+                    Ok(Variant::Nil)
+                }
             }
-            return Ok(Variant::Nil);
         }
         // unload channel
         Variant::Nil => {
             game_data.bgm_player_mut().stop(channel, Tween::default());
-            return Ok(Variant::Nil);
+            Ok(Variant::Nil)
         }
         _ => {
             log::error!("audio_load: Invalid path {:?}", path);
-            return Ok(Variant::Nil);
+            Ok(Variant::Nil)
         }
-    };
+    }
 }
 
 /// play audio on a specific channel, and loop it if needed

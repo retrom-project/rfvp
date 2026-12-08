@@ -1355,6 +1355,9 @@ pub unsafe extern "C" fn rfvp_pump_destroy(handle: *mut RfvpPumpHandle) {
     drop(Box::from_raw(handle));
 }
 
+#[cfg(all(test, not(feature = "no_std")))]
+mod audit_regression_tests;
+
 #[cfg(all(not(feature = "no_std"), feature = "gpu-render"))]
 #[no_mangle]
 pub unsafe extern "C" fn rfvp_run_entry(

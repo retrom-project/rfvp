@@ -391,7 +391,10 @@ impl Parser {
 
         #[cfg(not(feature = "old_school"))]
         {
-            if offset + len >= self.buffer.len() {
+            if offset
+                .checked_add(len)
+                .is_none_or(|end| end > self.buffer.len())
+            {
                 return Err(anyhow::anyhow!("offset out of bounds"));
             }
             let mut string = Vec::new();

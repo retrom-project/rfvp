@@ -170,6 +170,10 @@ impl Context {
         self.should_break = should_break;
     }
 
+    pub fn set_return_value(&mut self, value: Variant) {
+        self.return_value = value;
+    }
+
     pub fn should_break(&self) -> bool {
         self.should_break
     }
@@ -245,7 +249,14 @@ impl Context {
         if self.cur_stack_pos == 0 {
             bail!("no top of the stack")
         }
-        self.get_local(self.cur_stack_pos as i8)
+        let pos = self.to_global_offset()?;
+        let idx = pos
+            .checked_sub(1)
+            .ok_or_else(|| anyhow::anyhow!("stack pointer out of bounds"))?;
+        self.stack
+            .get(idx)
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("top: stack pointer out of bounds: {:x}", self.cursor))
     }
 
     fn get_local(&self, offset: i8) -> Result<Variant> {

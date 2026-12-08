@@ -439,6 +439,12 @@ pub fn prim_set_snow(
         .motion_manager
         .prim_manager
         .prim_init_with_type(id as i16, PrimType::PrimTypeSnow);
+    // Native FVP (WhiteEternity.exe @ 0x43bc40) binds the snow slot (0 or 1)
+    // to prim.texture_id (`sprt`); renderers look up SnowMotion via this field.
+    game_data
+        .motion_manager
+        .prim_manager
+        .prim_set_texture_id(id, mode);
     game_data.motion_manager.prim_manager.prim_set_op(id, 0, 0);
     game_data
         .motion_manager
@@ -685,26 +691,44 @@ pub fn prim_set_uv(
         return Ok(Variant::Nil);
     }
 
+    let (cur_u, cur_v) = {
+        let p = game_data.motion_manager.prim_manager.get_prim(id as i16);
+        (i32::from(p.get_u()), i32::from(p.get_v()))
+    };
+    let mut updated_uv = false;
     let u = match u.as_int() {
-        Some(u) => u,
-        None => {
-            log::error!("prim_set_uv: invalid u : {:?}", u);
-            return Ok(Variant::Nil);
+        Some(u) => {
+            updated_uv = true;
+            #[cfg(feature = "old_school")]
+            {
+                scale_i32(game_data, u)
+            }
+            #[cfg(not(feature = "old_school"))]
+            {
+                u
+            }
         }
+        None => cur_u,
     };
-
     let v = match v.as_int() {
-        Some(v) => v,
-        None => {
-            log::error!("prim_set_uv: invalid v : {:?}", v);
-            return Ok(Variant::Nil);
+        Some(v) => {
+            updated_uv = true;
+            #[cfg(feature = "old_school")]
+            {
+                scale_i32(game_data, v)
+            }
+            #[cfg(not(feature = "old_school"))]
+            {
+                v
+            }
         }
+        None => cur_v,
     };
-    #[cfg(feature = "old_school")]
-    let (u, v) = (scale_i32(game_data, u), scale_i32(game_data, v));
 
-    game_data.motion_manager.prim_manager.prim_set_uv(id, u, v);
-    game_data.motion_manager.prim_manager.prim_add_attr(id, 1);
+    if updated_uv {
+        game_data.motion_manager.prim_manager.prim_set_uv(id, u, v);
+        game_data.motion_manager.prim_manager.prim_add_attr(id, 1);
+    }
     game_data
         .motion_manager
         .prim_manager
@@ -732,41 +756,36 @@ pub fn prim_set_xy(
         return Ok(Variant::Nil);
     }
 
-    let x = if !x.is_nil() {
-        match x.as_int() {
-            Some(x) => x,
-            None => {
-                log::error!("prim_set_xy: invalid x : {:?}", x);
-                return Ok(Variant::Nil);
+    let (cur_x, cur_y) = {
+        let p = game_data.motion_manager.prim_manager.get_prim(id as i16);
+        (i32::from(p.get_x()), i32::from(p.get_y()))
+    };
+    let x = match x.as_int() {
+        Some(x) => {
+            #[cfg(feature = "old_school")]
+            {
+                scale_i32(game_data, x)
+            }
+            #[cfg(not(feature = "old_school"))]
+            {
+                x
             }
         }
-    } else {
-        game_data
-            .motion_manager
-            .prim_manager
-            .get_prim(id as i16)
-            .get_x()
-            .into()
+        None => cur_x,
     };
-
-    let y = if !y.is_nil() {
-        match y.as_int() {
-            Some(y) => y,
-            None => {
-                log::error!("prim_set_xy: invalid y : {:?}", y);
-                return Ok(Variant::Nil);
+    let y = match y.as_int() {
+        Some(y) => {
+            #[cfg(feature = "old_school")]
+            {
+                scale_i32(game_data, y)
+            }
+            #[cfg(not(feature = "old_school"))]
+            {
+                y
             }
         }
-    } else {
-        game_data
-            .motion_manager
-            .prim_manager
-            .get_prim(id as i16)
-            .get_y()
-            .into()
+        None => cur_y,
     };
-    #[cfg(feature = "old_school")]
-    let (x, y) = (scale_i32(game_data, x), scale_i32(game_data, y));
 
     game_data.motion_manager.prim_manager.prim_set_pos(id, x, y);
     game_data
@@ -796,51 +815,51 @@ pub fn prim_set_wh(
         return Ok(Variant::Nil);
     }
 
-    let w = if !w.is_nil() {
-        match w.as_int() {
-            Some(w) => w,
-            None => {
-                log::error!("prim_set_wh: invalid w : {:?}", w);
-                return Ok(Variant::Nil);
+    let (cur_w, cur_h) = {
+        let p = game_data.motion_manager.prim_manager.get_prim(id as i16);
+        (i32::from(p.get_w()), i32::from(p.get_h()))
+    };
+    let mut updated_wh = false;
+    let w = match w.as_int() {
+        Some(w) => {
+            updated_wh = true;
+            #[cfg(feature = "old_school")]
+            {
+                scale_i32(game_data, w)
+            }
+            #[cfg(not(feature = "old_school"))]
+            {
+                w
             }
         }
-    } else {
+        None => cur_w,
+    };
+    let h = match h.as_int() {
+        Some(h) => {
+            updated_wh = true;
+            #[cfg(feature = "old_school")]
+            {
+                scale_i32(game_data, h)
+            }
+            #[cfg(not(feature = "old_school"))]
+            {
+                h
+            }
+        }
+        None => cur_h,
+    };
+
+    if updated_wh {
         game_data
             .motion_manager
             .prim_manager
-            .get_prim(id as i16)
-            .get_w()
-            .into()
-    };
-
-    let h = if !h.is_nil() {
-        match h.as_int() {
-            Some(h) => h,
-            None => {
-                log::error!("prim_set_wh: invalid h : {:?}", h);
-                return Ok(Variant::Nil);
-            }
-        }
-    } else {
-        game_data
-            .motion_manager
-            .prim_manager
-            .get_prim(id as i16)
-            .get_h()
-            .into()
-    };
-    #[cfg(feature = "old_school")]
-    let (w, h) = (scale_i32(game_data, w), scale_i32(game_data, h));
-
-    game_data
-        .motion_manager
-        .prim_manager
-        .prim_set_size(id, w, h);
+            .prim_set_size(id, w, h);
+        game_data.motion_manager.prim_manager.prim_add_attr(id, 1);
+    }
     game_data
         .motion_manager
         .prim_manager
         .prim_add_attr(id, 0x40);
-    game_data.motion_manager.prim_manager.prim_add_attr(id, 1);
 
     Ok(Variant::Nil)
 }
@@ -1011,47 +1030,11 @@ pub fn graph_rgb(
         return Ok(Variant::Nil);
     }
 
-    let r = match r.as_int() {
-        Some(r) => {
-            if !(0..=200).contains(&r) {
-                100
-            } else {
-                r
-            }
-        }
-        None => {
-            log::error!("graph_rgb: invalid r : {:?}", r);
-            return Ok(Variant::Nil);
-        }
-    };
-
-    let g = match g.as_int() {
-        Some(g) => {
-            if !(0..=200).contains(&g) {
-                100
-            } else {
-                g
-            }
-        }
-        None => {
-            log::error!("graph_rgb: invalid g : {:?}", g);
-            return Ok(Variant::Nil);
-        }
-    };
-
-    let b = match b.as_int() {
-        Some(b) => {
-            if !(0..=200).contains(&b) {
-                100
-            } else {
-                b
-            }
-        }
-        None => {
-            log::error!("graph_rgb: invalid b : {:?}", b);
-            return Ok(Variant::Nil);
-        }
-    };
+    // Native FVP (WhiteEternity.exe @ 0x43a3d0) defaults each channel to 100
+    // and overrides it independently only when the argument is an Int in 0..=200.
+    let r = r.as_int().filter(|v| (0..=200).contains(v)).unwrap_or(100);
+    let g = g.as_int().filter(|v| (0..=200).contains(v)).unwrap_or(100);
+    let b = b.as_int().filter(|v| (0..=200).contains(v)).unwrap_or(100);
 
     game_data
         .motion_manager

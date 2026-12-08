@@ -274,16 +274,7 @@ impl PortableVm {
                 ctx.state.insert(ThreadState::RUNNING);
             }
         }
-        if status.contains(ThreadState::SLEEP) {
-            let ctx = &mut self.contexts[tid as usize];
-            if ctx.sleep_ms > frame_time_ms {
-                ctx.sleep_ms -= frame_time_ms;
-            } else {
-                ctx.sleep_ms = 0;
-                ctx.state.remove(ThreadState::SLEEP);
-                ctx.state.insert(ThreadState::RUNNING);
-            }
-        }
+        // Native FVP: `ThreadSleep(key)` is woken only by `ThreadRaise(key)`, not elapsed time.
     }
 
     fn context_status(&self, id: u32) -> ThreadState {
@@ -330,7 +321,7 @@ impl PortableVm {
 
     fn thread_raise(&mut self, time: u32) {
         for ctx in &mut self.contexts {
-            if ctx.state.contains(ThreadState::SLEEP) && ctx.wait_ms == time as u64 {
+            if ctx.state.contains(ThreadState::SLEEP) && ctx.sleep_ms == time as u64 {
                 ctx.state.remove(ThreadState::SLEEP);
                 ctx.state.insert(ThreadState::RUNNING);
             }
@@ -811,5 +802,61 @@ impl Context {
         let mut lhs = self.pop()?;
         op(&mut lhs, &rhs);
         self.push(lhs)
+    }
+}
+
+#[cfg(test)]
+mod audit_portable_tests {
+    use super::*;
+
+    #[test]
+    fn portable_neg_clears_non_numeric_to_nil() {
+        let mut v_int = Variant::Int(9);
+        v_int.neg();
+        assert_eq!(v_int, Variant::Int(-9));
+
+        let mut v_true = Variant::True;
+        v_true.neg();
+        assert_eq!(v_true, Variant::Nil);
+
+        let mut v_str = Variant::String(String::from("x"));
+        v_str.neg();
+        assert_eq!(v_str, Variant::Nil);
+    }
+
+    #[test]
+    fn portable_equal_true_wildcard_matches_native_fvp() {
+        let mut lhs = Variant::Int(0);
+        lhs.equal(&Variant::True);
+        assert_eq!(lhs, Variant::True);
+
+        let mut lhs = Variant::True;
+        lhs.equal(&Variant::Nil);
+        assert_eq!(lhs, Variant::Nil);
+
+        let mut lhs = Variant::Int(1);
+        lhs.equal(&Variant::Float(1.0));
+        assert_eq!(lhs, Variant::Nil);
+    }
+
+    #[test]
+    fn portable_thread_sleep_wakes_only_on_matching_raise() {
+        let mut vm = PortableVm::new(4, 4);
+        vm.thread_start(1, 0);
+        vm.current_id = 1;
+        vm.thread_sleep(50);
+
+        // Elapsed frame time must not wake a sleeping context.
+        vm.advance_timers(1, 500);
+        assert!(vm.context_status(1).contains(ThreadState::SLEEP));
+
+        // Mismatched raise key must not wake it.
+        vm.thread_raise(99);
+        assert!(vm.context_status(1).contains(ThreadState::SLEEP));
+
+        // Matching raise key wakes it immediately.
+        vm.thread_raise(50);
+        assert!(!vm.context_status(1).contains(ThreadState::SLEEP));
+        assert!(vm.context_status(1).contains(ThreadState::RUNNING));
     }
 }

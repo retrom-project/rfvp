@@ -87,6 +87,7 @@ impl SaveStateSnapshotV1 {
         }
 
         tm.apply_snapshot_v1(&self.vm);
+        tm.mark_loaded_return_values();
         Ok(())
     }
 }

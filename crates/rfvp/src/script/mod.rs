@@ -221,7 +221,7 @@ impl Variant {
         match self {
             Variant::Int(i) => *i = i.wrapping_neg(),
             Variant::Float(f) => *f = -*f,
-            _ => {}
+            _ => *self = Variant::Nil,
         }
     }
 
@@ -247,11 +247,18 @@ impl Variant {
 
     pub fn equal(&mut self, other: &Variant) {
         // Equality returns True (truthy) or Nil (falsey).
-        // NOTE: The original engine dispatches equality via a 7x7 routine table.
-        // Cross-type numeric equality is not implemented there, so we treat it as false.
+        // Native FVP (WhiteEternity.exe @ 0x44660c, AngelWish.exe @ 0x4193bc) dispatches
+        // equality via a 7x7 routine table where:
+        // - Nil == Nil is True
+        // - True == <any non-Nil value> and <any non-Nil value> == True are True
+        // - Cross-type numeric equality (Int vs Float) is False
         let result = match (&*self, other) {
             (Variant::Nil, Variant::Nil) => Variant::True,
-            (Variant::True, Variant::True) => Variant::True,
+            (Variant::True, other) | (other, Variant::True)
+                if !matches!(other, Variant::Nil | Variant::SavedStackInfo(_)) =>
+            {
+                Variant::True
+            }
 
             (Variant::Int(a), Variant::Int(b)) => {
                 if a == b {

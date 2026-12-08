@@ -1112,7 +1112,7 @@ impl ThreadManager {
 
     pub fn thread_raise(&mut self, time: u32) {
         for t in self.contexts.iter_mut() {
-            if t.status.contains(ThreadState::CONTEXT_STATUS_SLEEP) && t.wait_ms == time as u64 {
+            if t.status.contains(ThreadState::CONTEXT_STATUS_SLEEP) && t.sleep_ms == time as u64 {
                 t.status = (t.status.clone() & !ThreadState::CONTEXT_STATUS_SLEEP)
                     | ThreadState::CONTEXT_STATUS_RUNNING;
             }
@@ -1161,7 +1161,6 @@ impl ThreadManager {
                 }
                 ThreadRequest::Raise(time) => {
                     self.thread_raise(time);
-                    stop = true;
                 }
                 ThreadRequest::Next() => {
                     self.thread_next();
@@ -1249,6 +1248,12 @@ impl ThreadManager {
             t.start_addr = c.start_addr;
             t.ret = from_variant(c.return_value.clone());
             t.top = restore_frames(&c.stack);
+        }
+    }
+
+    pub fn mark_loaded_return_values(&mut self) {
+        for t in &mut self.contexts {
+            t.ret = from_variant(Variant::True);
         }
     }
 }
