@@ -288,7 +288,7 @@ pub const SYSCALL_SPECS: &[SyscallSpec] = &[
         name: "InputSetClick",
         group: "Input",
         handler: "InputSetClick",
-        argc: 1,
+        argc: 0,
         comment: "",
     },
     SyscallSpec {
@@ -722,14 +722,14 @@ pub const SYSCALL_SPECS: &[SyscallSpec] = &[
         name: "SnowStart",
         group: "Snow",
         handler: "SnowStart",
-        argc: 1,
+        argc: 2,
         comment: "",
     },
     SyscallSpec {
         name: "SnowStop",
         group: "Snow",
         handler: "SnowStop",
-        argc: 1,
+        argc: 2,
         comment: "",
     },
     SyscallSpec {

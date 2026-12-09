@@ -50,10 +50,29 @@ pub const MOVIE_SPRT_PRIM_ID: i16 = 4094;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MovieMode {
-    /// Normal playback: video + audio while freezing other engine actions.
+    /// Legacy modal playback (Gen 1 `MoviePlay`): video + audio while hiding the legacy shell.
     ModalWithAudio,
-    /// Render as a layer: video only, engine continues.
+    /// Modern/mid FVP layer playback (`Movie`): video + audio while keeping scripts running.
+    ///
+    /// Native FVP (`WhiteEternity.exe @ 0x43b120` -> `0x4221c0` / `0x422260`) always enables audio
+    /// and interprets `args[1] != Nil` as a loop flag (`looping = true`).
+    LayerWithAudio { looping: bool },
+    /// Render as a layer without audio; engine continues.
     LayerNoAudio,
+}
+
+impl MovieMode {
+    pub fn wants_audio(self) -> bool {
+        matches!(self, Self::ModalWithAudio | Self::LayerWithAudio { .. })
+    }
+
+    pub fn is_modal(self) -> bool {
+        matches!(self, Self::ModalWithAudio)
+    }
+
+    pub fn is_looping(self) -> bool {
+        matches!(self, Self::LayerWithAudio { looping: true })
+    }
 }
 
 /// A decoded frame, RGBA.
@@ -72,6 +91,12 @@ pub trait MovieSource: Send + Sync {
     fn next_frame(&mut self) -> Result<Option<MovieFrame>>;
 
     fn is_finished(&mut self) -> Result<bool>;
+
+    /// Rewind and restart playback from the beginning (used when looping is enabled).
+    /// Returns `Ok(true)` if the source successfully restarted, `Ok(false)` if unsupported.
+    fn restart(&mut self) -> Result<bool> {
+        Ok(false)
+    }
 
     /// Stop decoding and the soundtrack.
     fn stop(self: Box<Self>);
@@ -122,6 +147,7 @@ fn open(request: &MovieRequest<'_>) -> Result<Box<dyn MovieSource>> {
 pub struct VideoPlayerManager {
     playing: bool,
     modal: bool,
+    looping: bool,
     source: Option<Box<dyn MovieSource>>,
 }
 
@@ -130,6 +156,7 @@ impl core::fmt::Debug for VideoPlayerManager {
         f.debug_struct("VideoPlayerManager")
             .field("playing", &self.playing)
             .field("modal", &self.modal)
+            .field("looping", &self.looping)
             .field("loaded", &self.source.is_some())
             .finish()
     }
@@ -155,6 +182,10 @@ impl VideoPlayerManager {
         self.playing && self.modal
     }
 
+    pub fn is_looping(&self) -> bool {
+        self.playing && self.looping
+    }
+
     /// Start a movie, replacing the one playing.
     pub fn start(&mut self, request: MovieRequest<'_>, motion: &mut MotionManager) -> Result<()> {
         if self.playing {
@@ -163,11 +194,32 @@ impl VideoPlayerManager {
 
         let source = open(&request)?;
         self.playing = true;
-        self.modal = matches!(request.mode, MovieMode::ModalWithAudio);
+        self.modal = request.mode.is_modal();
+        self.looping = request.mode.is_looping();
         self.source = Some(source);
         self.ensure_layer(motion, request.screen_w as i16, request.screen_h as i16);
 
         // Prime the first frame.
+        self.tick(motion)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn start_with_source(
+        &mut self,
+        source: Box<dyn MovieSource>,
+        mode: MovieMode,
+        screen_w: i16,
+        screen_h: i16,
+        motion: &mut MotionManager,
+    ) -> Result<()> {
+        if self.playing {
+            self.stop(motion);
+        }
+        self.playing = true;
+        self.modal = mode.is_modal();
+        self.looping = mode.is_looping();
+        self.source = Some(source);
+        self.ensure_layer(motion, screen_w, screen_h);
         self.tick(motion)
     }
 
@@ -185,6 +237,7 @@ impl VideoPlayerManager {
         let Some(source) = self.source.as_mut() else {
             self.playing = false;
             self.modal = false;
+            self.looping = false;
             return Ok(());
         };
         if let Some(dt) = dt_ms {
@@ -196,7 +249,19 @@ impl VideoPlayerManager {
             motion.refresh_prims(MOVIE_GRAPH_ID);
         }
         if source.is_finished()? {
-            self.stop(motion);
+            if self.looping && source.restart()? {
+                if let Some(frame) = source.next_frame()? {
+                    motion.load_texture_from_buff(
+                        MOVIE_GRAPH_ID,
+                        frame.rgba,
+                        frame.width,
+                        frame.height,
+                    )?;
+                    motion.refresh_prims(MOVIE_GRAPH_ID);
+                }
+            } else {
+                self.stop(motion);
+            }
         }
         Ok(())
     }
@@ -204,6 +269,7 @@ impl VideoPlayerManager {
     pub fn stop(&mut self, motion: &mut MotionManager) {
         self.playing = false;
         self.modal = false;
+        self.looping = false;
 
         // Hide and unlink the movie layer primitives.
         // Keep the GraphBuff intact; it can be overwritten on next start.

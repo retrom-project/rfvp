@@ -1186,29 +1186,48 @@ unsafe impl Send for V3DSet {}
 unsafe impl Sync for V3DSet {}
 
 /// MotionAnim(prim_id, sprt_prim_id, time, mode_or_nil)
-/// IDA SYSCALL_SPECS: argc=4
+/// Native FVP (WhiteEternity.exe @ 0x43aa10):
+/// - requires prim_id in 1..=4095, sprt_prim_id in 1..=4095, time in 1..=300000
+/// - mode Int in 0..=1 => set_anim_motion(..., 1)
+/// - mode Int == 2     => set_anim_motion(..., 2)
+/// - Nil / other       => append_anim_motion(...)
 pub struct MotionAnim;
 impl Syscaller for MotionAnim {
     fn call(&self, game_data: &mut GameData, args: &[Variant]) -> Result<Variant> {
-        let prim_id = get_var!(args, 0).as_int().unwrap_or(0) as u32;
-        let sprt_prim_id = get_var!(args, 1).as_int().unwrap_or(0) as i32;
-        let time = get_var!(args, 2).as_int().unwrap_or(0) as i32;
+        let Some(prim_id) = get_var!(args, 0).as_int() else {
+            return Ok(Variant::Nil);
+        };
+        if !(1..=4095).contains(&prim_id) {
+            return Ok(Variant::Nil);
+        }
+        let Some(sprt_prim_id) = get_var!(args, 1).as_int() else {
+            return Ok(Variant::Nil);
+        };
+        if !(1..=4095).contains(&sprt_prim_id) {
+            return Ok(Variant::Nil);
+        }
+        let Some(time) = get_var!(args, 2).as_int() else {
+            return Ok(Variant::Nil);
+        };
+        if !(1..=300_000).contains(&time) {
+            return Ok(Variant::Nil);
+        }
         let mode = get_var!(args, 3);
 
         let _ = match mode {
-            Variant::Int(v) if *v <= 1 => {
+            Variant::Int(v) if (0..=1).contains(v) => {
                 game_data
                     .motion_manager
-                    .set_anim_motion(prim_id, sprt_prim_id, time, 1)
+                    .set_anim_motion(prim_id as u32, sprt_prim_id, time, 1)
             }
-            Variant::Int(v) if *v <= 2 => {
+            Variant::Int(2) => {
                 game_data
                     .motion_manager
-                    .set_anim_motion(prim_id, sprt_prim_id, time, 2)
+                    .set_anim_motion(prim_id as u32, sprt_prim_id, time, 2)
             }
             _ => game_data
                 .motion_manager
-                .append_anim_motion(prim_id, sprt_prim_id, time),
+                .append_anim_motion(prim_id as u32, sprt_prim_id, time),
         };
         Ok(Variant::Nil)
     }

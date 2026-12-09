@@ -52,6 +52,7 @@ struct Mp4Playback {
     last_presented_pts: i64,
 
     mp4_path: PathBuf,
+    mode: MovieMode,
 
     // Audio (decoded to a WAV container and played via Kira).
     audio_manager: Option<Arc<AudioManager>>,
@@ -69,33 +70,32 @@ impl Mp4Playback {
     ) -> Result<Self> {
         let stream = video_sys::VideoStream::open(&mp4_path).context("VideoStream::open")?;
 
-        let (audio_data, audio_manager) = match mode {
-            MovieMode::ModalWithAudio => {
-                let am = audio_manager;
-                let data = match am.as_ref() {
-                    None => {
-                        log::warn!("Movie audio decode skipped: no AudioManager");
+        let (audio_data, audio_manager) = if mode.wants_audio() {
+            let am = audio_manager;
+            let data = match am.as_ref() {
+                None => {
+                    log::warn!("Movie audio decode skipped: no AudioManager");
+                    None
+                }
+                Some(_) => match decode_mp4_audio_to_wav_bytes(&mp4_path) {
+                    Ok(Some(wav_bytes)) => Some(Arc::from(wav_bytes)),
+                    Ok(None) => {
+                        log::warn!(
+                            "Movie audio: no decodable audio track: {}",
+                            mp4_path.as_ref().display()
+                        );
                         None
                     }
-                    Some(_) => match decode_mp4_audio_to_wav_bytes(&mp4_path) {
-                        Ok(Some(wav_bytes)) => Some(Arc::from(wav_bytes)),
-                        Ok(None) => {
-                            log::warn!(
-                                "Movie audio: no decodable audio track: {}",
-                                mp4_path.as_ref().display()
-                            );
-                            None
-                        }
-                        Err(e) => {
-                            // Audio is best-effort; keep video playing even if audio fails.
-                            log::warn!("Movie audio decode failed: {e:?}");
-                            None
-                        }
-                    },
-                };
-                (data, am)
-            }
-            MovieMode::LayerNoAudio => (None, None),
+                    Err(e) => {
+                        // Audio is best-effort; keep video playing even if audio fails.
+                        log::warn!("Movie audio decode failed: {e:?}");
+                        None
+                    }
+                },
+            };
+            (data, am)
+        } else {
+            (None, None)
         };
 
         Ok(Self {
@@ -105,6 +105,7 @@ impl Mp4Playback {
             base_pts_us: None,
             last_presented_pts: i64::MIN,
             mp4_path: mp4_path.as_ref().to_path_buf(),
+            mode,
             audio_manager,
             audio_data,
             audio_playing: false,
@@ -209,6 +210,8 @@ struct WmvPlayback {
     last_presented_pts_ms: u32,
 
     stop_flag: Arc<AtomicBool>,
+    wmv_path: PathBuf,
+    mode: MovieMode,
 
     // We always upload scaled frames sized to the screen.
     screen_w: u32,
@@ -233,30 +236,29 @@ impl WmvPlayback {
     ) -> Result<Self> {
         let wmv_path = wmv_path.as_ref().to_path_buf();
         let stop_flag = Arc::new(AtomicBool::new(false));
-        let (audio_data, audio_manager, audio_control) = match mode {
-            MovieMode::ModalWithAudio => {
-                let am = audio_manager;
-                let (data, control) = match am.as_ref() {
-                    None => {
-                        log::warn!("WMV movie audio decode skipped: no AudioManager");
-                        (None, None)
-                    }
-                    Some(am) if am.pcm_stream_supported() => {
-                        match start_wma_pcm_stream(am, &wmv_path, &stop_flag) {
-                            Ok(control) => (None, Some(control)),
-                            Err(e) => {
-                                log::warn!(
-                                    "WMV audio streaming failed; using whole-clip decode: {e:?}"
-                                );
-                                (decode_wmv_audio_to_wav_bytes_fallback(&wmv_path), None)
-                            }
+        let (audio_data, audio_manager, audio_control) = if mode.wants_audio() {
+            let am = audio_manager;
+            let (data, control) = match am.as_ref() {
+                None => {
+                    log::warn!("WMV movie audio decode skipped: no AudioManager");
+                    (None, None)
+                }
+                Some(am) if am.pcm_stream_supported() => {
+                    match start_wma_pcm_stream(am, &wmv_path, &stop_flag) {
+                        Ok(control) => (None, Some(control)),
+                        Err(e) => {
+                            log::warn!(
+                                "WMV audio streaming failed; using whole-clip decode: {e:?}"
+                            );
+                            (decode_wmv_audio_to_wav_bytes_fallback(&wmv_path), None)
                         }
                     }
-                    Some(_) => (decode_wmv_audio_to_wav_bytes_fallback(&wmv_path), None),
-                };
-                (data, am, control)
-            }
-            MovieMode::LayerNoAudio => (None, None, None),
+                }
+                Some(_) => (decode_wmv_audio_to_wav_bytes_fallback(&wmv_path), None),
+            };
+            (data, am, control)
+        } else {
+            (None, None, None)
         };
 
         let (tx, rx) = crossbeam_channel::bounded::<WmvRgbaFrame>(2);
@@ -320,6 +322,8 @@ impl WmvPlayback {
             base_pts_ms: None,
             last_presented_pts_ms: u32::MAX,
             stop_flag,
+            wmv_path,
+            mode,
             screen_w,
             screen_h,
             audio_manager,
@@ -454,6 +458,8 @@ struct MpegPlayback {
     last_presented_pts_ms: i64,
 
     stop_flag: Arc<AtomicBool>,
+    mpeg_path: PathBuf,
+    mode: MovieMode,
 
     // We always upload scaled frames sized to the screen.
     screen_w: u32,
@@ -476,33 +482,32 @@ impl MpegPlayback {
     ) -> Result<Self> {
         let mpeg_path = mpeg_path.as_ref().to_path_buf();
 
-        let (audio_data, audio_manager) = match mode {
-            MovieMode::ModalWithAudio => {
-                let am = audio_manager;
-                let data = match am.as_ref() {
-                    None => {
-                        log::warn!("MPEG movie audio decode skipped: no AudioManager");
+        let (audio_data, audio_manager) = if mode.wants_audio() {
+            let am = audio_manager;
+            let data = match am.as_ref() {
+                None => {
+                    log::warn!("MPEG movie audio decode skipped: no AudioManager");
+                    None
+                }
+                Some(_) => match decode_mpeg_audio_to_wav_bytes(&mpeg_path) {
+                    Ok(Some(wav_bytes)) => Some(Arc::from(wav_bytes)),
+                    Ok(None) => {
+                        log::warn!(
+                            "MPEG movie audio: no decodable audio track: {}",
+                            mpeg_path.display()
+                        );
                         None
                     }
-                    Some(_) => match decode_mpeg_audio_to_wav_bytes(&mpeg_path) {
-                        Ok(Some(wav_bytes)) => Some(Arc::from(wav_bytes)),
-                        Ok(None) => {
-                            log::warn!(
-                                "MPEG movie audio: no decodable audio track: {}",
-                                mpeg_path.display()
-                            );
-                            None
-                        }
-                        Err(e) => {
-                            // Audio is best-effort; keep video playing even if audio fails.
-                            log::warn!("MPEG movie audio decode failed: {e:?}");
-                            None
-                        }
-                    },
-                };
-                (data, am)
-            }
-            MovieMode::LayerNoAudio => (None, None),
+                    Err(e) => {
+                        // Audio is best-effort; keep video playing even if audio fails.
+                        log::warn!("MPEG movie audio decode failed: {e:?}");
+                        None
+                    }
+                },
+            };
+            (data, am)
+        } else {
+            (None, None)
         };
 
         let stop_flag = Arc::new(AtomicBool::new(false));
@@ -599,6 +604,8 @@ impl MpegPlayback {
             base_pts_ms: None,
             last_presented_pts_ms: i64::MIN,
             stop_flag,
+            mpeg_path,
+            mode,
             screen_w,
             screen_h,
             audio_manager,
@@ -1183,6 +1190,17 @@ impl MovieSource for Mp4Playback {
         Ok(Mp4Playback::is_finished(self))
     }
 
+    fn restart(&mut self) -> Result<bool> {
+        let next = Self::open_from_mp4_bytes(
+            &self.mp4_path,
+            self.mode,
+            self.audio_manager.clone(),
+        )?;
+        let prev = std::mem::replace(self, next);
+        prev.stop_and_cleanup();
+        Ok(true)
+    }
+
     fn stop(self: Box<Self>) {
         self.stop_and_cleanup();
     }
@@ -1208,6 +1226,19 @@ impl MovieSource for WmvPlayback {
         Ok(WmvPlayback::is_finished(self))
     }
 
+    fn restart(&mut self) -> Result<bool> {
+        let next = Self::open_from_wmv_path(
+            &self.wmv_path,
+            self.mode,
+            self.screen_w,
+            self.screen_h,
+            self.audio_manager.clone(),
+        )?;
+        let prev = std::mem::replace(self, next);
+        prev.stop_and_cleanup();
+        Ok(true)
+    }
+
     fn stop(self: Box<Self>) {
         self.stop_and_cleanup();
     }
@@ -1231,6 +1262,19 @@ impl MovieSource for MpegPlayback {
 
     fn is_finished(&mut self) -> Result<bool> {
         Ok(MpegPlayback::is_finished(self))
+    }
+
+    fn restart(&mut self) -> Result<bool> {
+        let next = Self::open_from_mpeg_path(
+            &self.mpeg_path,
+            self.mode,
+            self.screen_w,
+            self.screen_h,
+            self.audio_manager.clone(),
+        )?;
+        let prev = std::mem::replace(self, next);
+        prev.stop_and_cleanup();
+        Ok(true)
     }
 
     fn stop(self: Box<Self>) {

@@ -14,42 +14,37 @@ use crate::subsystem::world::GameData;
 
 use super::Syscaller;
 
-/// Movie(path, flag)
+/// Movie(path, loop_flag)
 ///
-/// Original-engine semantics (IDA):
-/// - `flag` is treated as a boolean by **Type**, not by value.
-///   - `flag == nil`  => effect/layer movie (video only)
-///   - `flag != nil`  => normal modal movie (video + audio)
-///
-/// In layer mode, the movie is rendered into a reserved GraphBuff slot and drawn via a reserved
-/// sprite in the root=0 prim tree. A non-nil flag enables movie audio, but does not halt the
-/// script engine; the original executable keeps running script contexts while a movie is active.
+/// Native FVP semantics (Binary-First Verified):
+/// - Gen 2 (`Hoshimemo_EH.exe @ 0x435180`, argc=1) and Gen 3 (`WhiteEternity.exe @ 0x43b120`
+///   -> `Movie::Load @ 0x422430` / `Movie::Play @ 0x4221c0` / `Movie::Update @ 0x422260`, argc=2)
+///   ALWAYS enable movie audio and NEVER halt the script VM (scripts attach the movie prim to
+///   texture `-2` and poll `MovieState(0)`/`MovieState(1)` and input).
+/// - `loop_flag` (`args[1]`, defaulting to `Nil` for 1-arg scripts) controls looping by Type:
+///   - `loop_flag == nil`  => play once with audio
+///   - `loop_flag != nil`  => loop playback with audio until `MovieStop()`
 pub fn movie_play(game_data: &mut GameData, path: &Variant, flag: &Variant) -> Result<Variant> {
+    let mode = MovieMode::LayerWithAudio {
+        looping: !flag.is_nil(),
+    };
+    movie_play_with_mode(game_data, path, mode)
+}
+
+pub(crate) fn movie_play_with_mode(
+    game_data: &mut GameData,
+    path: &Variant,
+    mode: MovieMode,
+) -> Result<Variant> {
     let path = match path {
         Variant::String(path) | Variant::ConstString(path, _) => path.as_str(),
         _ => return Ok(Variant::Nil),
     };
 
-    let is_layer_effect = flag.is_nil();
-
-    log::info!(
-        "MoviePlay: path={} flag={:?} is_layer_effect={}",
-        path,
-        flag,
-        is_layer_effect
-    );
-
-    log::info!("Movie: path={path:?} layer_effect={is_layer_effect}");
+    log::info!("Movie: path={path:?} mode={mode:?}");
 
     let (w, h) = (game_data.get_width() as u32, game_data.get_height() as u32);
-
-    let mode = if is_layer_effect {
-        MovieMode::LayerNoAudio
-    } else {
-        MovieMode::ModalWithAudio
-    };
-
-    let audio = if matches!(mode, MovieMode::ModalWithAudio) {
+    let audio = if mode.wants_audio() {
         Some(game_data.audio_manager())
     } else {
         None

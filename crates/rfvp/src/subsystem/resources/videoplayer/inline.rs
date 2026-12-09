@@ -24,9 +24,11 @@ struct WmvRgbaFrame {
 }
 
 struct WmvPlayback {
-    dec: AsfWmv2Decoder<VfsStream>,
+    dec: Option<AsfWmv2Decoder<VfsStream>>,
     #[cfg(feature = "native-video")]
     audio_dec: Option<wmv_decoder::AsfWmaDecoder<VfsStream>>,
+    #[cfg(feature = "native-video")]
+    audio_stream_idle: Option<VfsStream>,
     audio: Option<Arc<AudioManager>>,
     stash: VecDeque<WmvRgbaFrame>,
     started_at: Option<Instant>,
@@ -57,9 +59,11 @@ impl WmvPlayback {
         #[cfg(not(feature = "native-video"))]
         let _ = audio_stream;
         Ok(Self {
-            dec,
+            dec: Some(dec),
             #[cfg(feature = "native-video")]
             audio_dec,
+            #[cfg(feature = "native-video")]
+            audio_stream_idle: None,
             audio,
             stash: VecDeque::new(),
             started_at: None,
@@ -75,13 +79,19 @@ impl WmvPlayback {
     fn pump_audio(&mut self, up_to_pts_ms: u32) {
         #[cfg(feature = "native-video")]
         {
-            let (Some(audio_dec), Some(audio)) = (self.audio_dec.as_mut(), self.audio.as_ref())
-            else {
+            let Some(audio) = self.audio.as_ref() else {
                 return;
             };
+            if self.audio_dec.is_none() {
+                return;
+            }
             // Keep roughly 250ms of audio decoded ahead of video PTS.
             let target = up_to_pts_ms.saturating_add(250);
+            let mut finished = false;
             for _ in 0..8 {
+                let Some(audio_dec) = self.audio_dec.as_mut() else {
+                    break;
+                };
                 match audio_dec.next_frame() {
                     Ok(Some(af)) => {
                         audio.push_movie_pcm(
@@ -94,9 +104,14 @@ impl WmvPlayback {
                         }
                     }
                     Ok(None) | Err(_) => {
-                        self.audio_dec = None;
+                        finished = true;
                         break;
                     }
+                }
+            }
+            if finished {
+                if let Some(audio_dec) = self.audio_dec.take() {
+                    self.audio_stream_idle = Some(audio_dec.into_inner());
                 }
             }
         }
@@ -106,7 +121,11 @@ impl WmvPlayback {
 
     fn fill_stash(&mut self) -> Result<()> {
         while !self.eof && self.stash.len() < MAX_MOVIE_STASH_FRAMES {
-            match self.dec.next_frame().context("inline WMV next_frame")? {
+            let Some(dec) = self.dec.as_mut() else {
+                self.eof = true;
+                break;
+            };
+            match dec.next_frame().context("inline WMV next_frame")? {
                 Some(frame) => {
                     let mut rgba = Vec::new();
                     yuv420_to_rgba_scaled(&frame.frame, self.screen_w, self.screen_h, &mut rgba);
@@ -436,6 +455,39 @@ impl MovieSource for WmvPlayback {
         WmvPlayback::is_finished(self)
     }
 
+    fn restart(&mut self) -> Result<bool> {
+        use std::io::SeekFrom;
+        let Some(dec) = self.dec.take() else {
+            return Ok(false);
+        };
+        let mut stream = dec.into_inner();
+        stream.seek(SeekFrom::Start(0))?;
+        self.dec = Some(AsfWmv2Decoder::open(stream).context("inline WMV restart open")?);
+        #[cfg(feature = "native-video")]
+        {
+            let audio_stream = self
+                .audio_dec
+                .take()
+                .map(|d| d.into_inner())
+                .or_else(|| self.audio_stream_idle.take());
+            if let Some(mut s) = audio_stream {
+                if s.seek(SeekFrom::Start(0)).is_ok() {
+                    self.audio_dec = wmv_decoder::AsfWmaDecoder::open(s).ok();
+                }
+            }
+        }
+        if let Some(audio) = self.audio.as_ref() {
+            audio.stop_movie_pcm();
+        }
+        self.stash.clear();
+        self.started_at = None;
+        self.virtual_elapsed_ms = self.virtual_elapsed_ms.map(|_| 0);
+        self.base_pts_ms = None;
+        self.last_presented_pts_ms = u32::MAX;
+        self.eof = false;
+        Ok(true)
+    }
+
     fn stop(self: Box<Self>) {
         self.stop_and_cleanup();
     }
@@ -464,6 +516,23 @@ impl MovieSource for MpegPlayback {
 
     fn is_finished(&mut self) -> Result<bool> {
         MpegPlayback::is_finished(self)
+    }
+
+    fn restart(&mut self) -> Result<bool> {
+        use std::io::SeekFrom;
+        self.stream.seek(SeekFrom::Start(0))?;
+        self.pipe = MpegAvPipeline::new();
+        if let Some(audio) = self.audio.as_ref() {
+            audio.stop_movie_pcm();
+        }
+        self.stash.clear();
+        self.started_at = None;
+        self.virtual_elapsed_ms = self.virtual_elapsed_ms.map(|_| 0);
+        self.base_pts_ms = None;
+        self.last_presented_pts_ms = i64::MIN;
+        self.eof = false;
+        self.flushed = false;
+        Ok(true)
     }
 
     fn stop(self: Box<Self>) {

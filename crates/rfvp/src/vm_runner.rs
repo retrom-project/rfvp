@@ -282,20 +282,9 @@ impl VmRunner {
             }
         }
 
-        // SLEEP timer
-        if status.contains(ThreadState::CONTEXT_STATUS_SLEEP) {
-            let sleep_time = self.tm.get_context_sleeping_time(tid);
-            if sleep_time > frame_time_ms {
-                self.tm
-                    .set_context_sleeping_time(tid, sleep_time - frame_time_ms);
-            } else {
-                self.tm.set_context_sleeping_time(tid, 0);
-                let mut new_status = status.clone();
-                new_status.remove(ThreadState::CONTEXT_STATUS_SLEEP);
-                new_status.insert(ThreadState::CONTEXT_STATUS_RUNNING);
-                self.tm.set_context_status(tid, new_status);
-            }
-        }
+        // Native FVP (`WhiteEternity.exe @ 0x445440`, `AngelWish.exe @ 0x4178a0`):
+        // `CONTEXT_STATUS_SLEEP` is NOT a countdown timer — sleeping contexts remain suspended
+        // until another thread wakes them via `ThreadRaise(key)` with a matching sleep key.
 
         // Original engine (exec_script_bytecode @ 0x445440): DISSOLVE_WAIT is
         // cleared solely when Scene::dis_wait <= 1.  Dissolve2 is an rfvp-internal
@@ -397,7 +386,6 @@ impl VmRunner {
                     }
                     ThreadRequest::Raise(time) => {
                         self.tm.thread_raise(time);
-                        must_yield = true;
                     }
                     ThreadRequest::Next() => {
                         self.tm.thread_next();

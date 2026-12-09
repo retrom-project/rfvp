@@ -175,12 +175,12 @@ impl ThreadManager {
     }
 
     pub fn thread_raise(&mut self, time: u32) {
+        // Native FVP (WhiteEternity.exe @ 0x437b80 -> 0x4447e0, AngelWish.exe @ 0x40d300 -> 0x417870)
+        // wakes every sleeping thread whose sleep key matches `time`.
         for i in 0..self.total_contexts() {
             let status = self.contexts[i].get_status();
-            // wtf?
-            // both sleep and raise are never used
             if status.contains(ThreadState::CONTEXT_STATUS_SLEEP)
-                && self.contexts[i].get_waiting_time() == time as u64
+                && self.contexts[i].get_sleeping_time() == time as u64
             {
                 self.contexts[i].set_status(
                     (status & !ThreadState::CONTEXT_STATUS_SLEEP)
@@ -250,6 +250,16 @@ impl ThreadManager {
             for (ctx, c) in self.contexts.iter_mut().zip(snap.contexts.iter()) {
                 ctx.apply_snapshot_v1(c);
             }
+        }
+    }
+
+    /// Native FVP (`WhiteEternity.exe @ 0x43f100-0x43f128`, `Hoshimemo_EH.exe @ 0x43a3f3-0x43a418`)
+    /// sets `ctx.return_value = Variant::True` across all restored thread contexts during
+    /// save-slot `Load`, so scripts checking `SaveCreate(3, ...)` / `ThreadNext()` immediately
+    /// enter their post-load recovery branch.
+    pub fn mark_loaded_return_values(&mut self) {
+        for ctx in &mut self.contexts {
+            ctx.set_return_value(crate::script::Variant::True);
         }
     }
 }

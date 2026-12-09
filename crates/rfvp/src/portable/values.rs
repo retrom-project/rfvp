@@ -111,7 +111,7 @@ impl Variant {
         match self {
             Self::Int(v) => *v = v.wrapping_neg(),
             Self::Float(v) => *v = -*v,
-            _ => {}
+            _ => *self = Self::Nil,
         }
     }
 
@@ -236,7 +236,12 @@ impl Variant {
 
 fn values_equal(lhs: &Variant, rhs: &Variant) -> bool {
     match (lhs, rhs) {
-        (Variant::Nil, Variant::Nil) | (Variant::True, Variant::True) => true,
+        (Variant::Nil, Variant::Nil) => true,
+        (Variant::True, other) | (other, Variant::True)
+            if !matches!(other, Variant::Nil | Variant::SavedStackInfo(_)) =>
+        {
+            true
+        }
         (Variant::Int(a), Variant::Int(b)) => a == b,
         (Variant::Float(a), Variant::Float(b)) => a == b,
         (Variant::String(a), Variant::String(b))

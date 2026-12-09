@@ -18,7 +18,8 @@ use crate::script::Variant;
 use crate::subsystem::world::GameData;
 use crate::utils::stable_hash::StableHashMap;
 
-use super::movie::movie_play;
+use super::movie::movie_play_with_mode;
+use crate::subsystem::resources::videoplayer::MovieMode;
 use super::saveload::load;
 use super::text::text_suspend_chr;
 use super::{get_var, Syscaller};
@@ -436,12 +437,22 @@ pub fn save_title(_game_data: &mut GameData) -> Result<Variant> {
     Ok(Variant::Nil)
 }
 
+/// Gen 1 `MoviePlay(path, flag, nil)` (`AngelWish.exe @ 0x40bb40` -> `0x413e00`):
+/// validates `flag` as Int in `0..=7`, starts modal movie playback with audio, and yields.
 pub fn movie_play_legacy(
     game_data: &mut GameData,
     path: &Variant,
     flag: &Variant,
 ) -> Result<Variant> {
-    movie_play(game_data, path, flag)
+    let Some(v) = flag.as_int() else {
+        return Ok(Variant::Nil);
+    };
+    if !(0..=7).contains(&v) {
+        return Ok(Variant::Nil);
+    }
+    let res = movie_play_with_mode(game_data, path, MovieMode::ModalWithAudio)?;
+    game_data.thread_wrapper.should_break();
+    Ok(res)
 }
 
 /// Original PrimSetClip resets the prim clip rect to the full virtual screen. rfvp does not

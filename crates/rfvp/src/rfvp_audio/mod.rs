@@ -272,7 +272,10 @@ compile_error!("features `audio` and `no-audio` are mutually exclusive outside U
 pub struct NullBackend;
 
 impl AudioBackend for NullBackend {
-    fn load(&self, _id: AudioStreamId, _source: &SoundSource, _vfs: &Vfs) -> Result<()> {
+    fn load(&self, _id: AudioStreamId, source: &SoundSource, vfs: &Vfs) -> Result<()> {
+        if let SoundSource::Named(name) = source {
+            let _ = vfs.open_stream_with_len(name)?;
+        }
         Ok(())
     }
     fn unload(&self, _id: AudioStreamId) {}

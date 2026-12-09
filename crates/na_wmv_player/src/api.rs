@@ -760,6 +760,11 @@ impl<R: Read + Seek> AsfWmaDecoder<R> {
         self.asf.play_duration_ms
     }
 
+    /// Consume the decoder and return the underlying reader.
+    pub fn into_inner(self) -> R {
+        self.reader
+    }
+
     /// Decode the next audio frame.
     ///
     /// Returns `Ok(None)` on end-of-stream.
@@ -894,6 +899,11 @@ impl<R: Read + Seek> AsfWmv2Decoder<R> {
 
     pub fn duration_ms(&self) -> Option<u64> {
         self.asf.play_duration_ms
+    }
+
+    /// Consume the decoder and return the underlying reader.
+    pub fn into_inner(self) -> R {
+        self.reader
     }
 
     /// Decode the next video frame.

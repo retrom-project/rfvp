@@ -321,7 +321,7 @@ unsafe impl Sync for PartsMotionPause {}
 pub struct PartsMotionStop;
 impl Syscaller for PartsMotionStop {
     fn call(&self, game_data: &mut GameData, args: &[Variant]) -> Result<Variant> {
-        parts_motion_stop(game_data, &args[0])
+        parts_motion_stop(game_data, get_var!(args, 0))
     }
 }
 
@@ -331,7 +331,7 @@ unsafe impl Sync for PartsMotionStop {}
 pub struct PartsMotionTest;
 impl Syscaller for PartsMotionTest {
     fn call(&self, game_data: &mut GameData, args: &[Variant]) -> Result<Variant> {
-        parts_motion_test(game_data, &args[0])
+        parts_motion_test(game_data, get_var!(args, 0))
     }
 }
 
@@ -341,7 +341,13 @@ unsafe impl Sync for PartsMotionTest {}
 pub struct PartsRGB;
 impl Syscaller for PartsRGB {
     fn call(&self, game_data: &mut GameData, args: &[Variant]) -> Result<Variant> {
-        parts_rgb(game_data, &args[0], &args[1], &args[2], &args[3])
+        parts_rgb(
+            game_data,
+            get_var!(args, 0),
+            get_var!(args, 1),
+            get_var!(args, 2),
+            get_var!(args, 3),
+        )
     }
 }
 
@@ -351,7 +357,7 @@ unsafe impl Sync for PartsRGB {}
 pub struct PartsSelect;
 impl Syscaller for PartsSelect {
     fn call(&self, game_data: &mut GameData, args: &[Variant]) -> Result<Variant> {
-        parts_select(game_data, &args[0], &args[1])
+        parts_select(game_data, get_var!(args, 0), get_var!(args, 1))
     }
 }
 
