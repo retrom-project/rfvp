@@ -30,7 +30,7 @@ use rfvp_bitmap::{
 };
 
 #[cfg(not(feature = "old_school"))]
-use ab_glyph::{Font as _, FontArc, PxScale, ScaleFont};
+use ab_glyph::{Font as _, FontArc, FontRef, FontVec, PxScale, ScaleFont, VariableFont};
 #[cfg(all(feature = "no_std", not(feature = "old_school")))]
 use core_maths::CoreFloat;
 
@@ -199,16 +199,22 @@ impl Font {
 impl Font {
     /// Parse a font from a `'static` byte slice (e.g. `include_bytes!`).
     /// Avoids copying the byte slice — uses `ab_glyph::FontRef` internally.
+    /// Variable fonts such as `NotoSansSC[wght].ttf` default to weight 100
+    /// (Thin); pin regular weight 400 when a `wght` axis is present.
     pub fn from_static(bytes: &'static [u8]) -> Result<Self, ab_glyph::InvalidFont> {
+        let mut font = FontRef::try_from_slice(bytes)?;
+        let _ = font.set_variation(b"wght", 400.0);
         Ok(Self {
-            inner: FontArc::try_from_slice(bytes)?,
+            inner: FontArc::from(font),
         })
     }
 
     /// Parse a font from owned bytes (e.g. `fs::read`).
     pub fn from_vec(bytes: Vec<u8>) -> Result<Self, ab_glyph::InvalidFont> {
+        let mut font = FontVec::try_from_vec(bytes)?;
+        let _ = font.set_variation(b"wght", 400.0);
         Ok(Self {
-            inner: FontArc::try_from_vec(bytes)?,
+            inner: FontArc::from(font),
         })
     }
 
