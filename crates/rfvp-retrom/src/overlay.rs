@@ -380,6 +380,45 @@ impl LegacySaveLoadModal {
         ((px, py, pw, ph), row_y0, row_h)
     }
 
+    pub(crate) fn format_slot_label(gd: &GameData, slot: u32) -> String {
+        if gd.save_manager().test_save_slot(slot) {
+            let year = gd.save_manager().get_year(slot);
+            let month = gd.save_manager().get_month(slot);
+            let day = gd.save_manager().get_day(slot);
+            let hour = gd.save_manager().get_hour(slot);
+            let minute = gd.save_manager().get_minute(slot);
+            let stamp = if (2000..=9999).contains(&year)
+                && (1..=12).contains(&month)
+                && (1..=31).contains(&day)
+                && hour <= 23
+                && minute <= 59
+            {
+                format!("{:04}/{:02}/{:02} {:02}:{:02}  ", year, month, day, hour, minute)
+            } else {
+                String::new()
+            };
+            let title = gd.save_manager().get_save_scene_title(slot);
+            let text = if title.is_empty() {
+                gd.save_manager().get_save_title(slot)
+            } else {
+                title
+            };
+            let hooked = gd
+                .text_hook()
+                .and_then(|hook| hook.resolve_text(&text, None))
+                .unwrap_or(text);
+            let display = gd.motion_manager().text_manager().remap_display_text(&hooked);
+            format!(
+                "Slot {:03}  {}{}",
+                slot + 1,
+                stamp,
+                if display.is_empty() { "Saved" } else { &display }
+            )
+        } else {
+            format!("Slot {:03}  --- Empty ---", slot + 1)
+        }
+    }
+
     pub fn composite_rgba(&self, pixels: &mut [u8], width: u32, height: u32, gd: &GameData) {
         if !self.active {
             return;
@@ -425,38 +464,7 @@ impl LegacySaveLoadModal {
             };
             fill_rect(pixels, width, height, rect, bg);
             stroke_rect(pixels, width, height, rect, [180, 188, 204, 255]);
-            let label = if gd.save_manager().test_save_slot(slot) {
-                let year = gd.save_manager().get_year(slot);
-                let month = gd.save_manager().get_month(slot);
-                let day = gd.save_manager().get_day(slot);
-                let hour = gd.save_manager().get_hour(slot);
-                let minute = gd.save_manager().get_minute(slot);
-                let stamp = if (2000..=9999).contains(&year)
-                    && (1..=12).contains(&month)
-                    && (1..=31).contains(&day)
-                    && hour <= 23
-                    && minute <= 59
-                {
-                    format!("{:04}/{:02}/{:02} {:02}:{:02}  ", year, month, day, hour, minute)
-                } else {
-                    String::new()
-                };
-                let title = gd.save_manager().get_save_scene_title(slot);
-                let text = if title.is_empty() {
-                    gd.save_manager().get_save_title(slot)
-                } else {
-                    title
-                };
-                let display = gd.motion_manager().text_manager().remap_display_text(&text);
-                format!(
-                    "Slot {:03}  {}{}",
-                    slot + 1,
-                    stamp,
-                    if display.is_empty() { "Saved" } else { &display }
-                )
-            } else {
-                format!("Slot {:03}  --- Empty ---", slot + 1)
-            };
+            let label = Self::format_slot_label(gd, slot);
             draw_text_left(
                 &self.font,
                 pixels,

@@ -594,6 +594,8 @@ pub fn text_pos(
     Ok(Variant::Nil)
 }
 
+const MAX_TEXT_PRINT_BYTES: usize = 4096;
+
 pub fn text_print(game_data: &mut GameData, id: &Variant, content: &Variant) -> Result<Variant> {
     let id = match id {
         Variant::Int(id) => *id,
@@ -608,91 +610,72 @@ pub fn text_print(game_data: &mut GameData, id: &Variant, content: &Variant) -> 
         return Ok(Variant::Nil);
     }
 
-    match content {
-        Variant::String(s) => {
-            if s.len() >= 512 {
-                log::error!("text_print: content length >= 512 is not supported");
-                return Ok(Variant::Nil);
-            }
-            game_data
-                .motion_manager
-                .text_manager
-                .set_text_content(id, s);
-            super::legacy::on_legacy_text_print(s, id);
-            let _ =
-                game_data
-                    .motion_manager
-                    .text_upload_slot(id, &game_data.fontface_manager, true);
-            let ctrl_down = (game_data.inputs_manager.get_input_state()
-                & (1u32 << (KeyCode::Ctrl as u32)))
-                != 0;
-            let pulse = game_data.inputs_manager.peek_control_pulse();
-            let global0 = GLOBAL.lock().unwrap().get_int_var(0);
-            if game_data
-                .motion_manager
-                .text_manager
-                .should_block_on_print(id, global0, ctrl_down, pulse)
-            {
-                let tid = game_data.get_current_thread();
-                game_data
-                    .motion_manager
-                    .text_manager
-                    .arm_sync_print_wait(id, tid);
-                game_data.thread_wrapper.thread_text_wait(tid);
-                game_data.thread_wrapper.should_break();
-            }
-            Ok(Variant::Nil)
-        }
-        Variant::ConstString(s, addr) => {
-            if s.len() >= 512 {
-                log::error!("text_print: content length >= 512 is not supported");
-                return Ok(Variant::Nil);
-            }
-            // Const-string prints like a normal string AND marks a bitmap by its offset.
-            // IMPORTANT: without uploading the updated slot buffer, the visible text stays stale
-            // (typically still the cleared TextBuff), which makes the message window appear empty.
-            game_data
-                .motion_manager
-                .text_manager
-                .set_text_content(id, s);
-            super::legacy::on_legacy_text_print(s, id);
-            let _ =
-                game_data
-                    .motion_manager
-                    .text_upload_slot(id, &game_data.fontface_manager, true);
-            let ctrl_down = (game_data.inputs_manager.get_input_state()
-                & (1u32 << (KeyCode::Ctrl as u32)))
-                != 0;
-            let pulse = game_data.inputs_manager.peek_control_pulse();
-            let global0 = GLOBAL.lock().unwrap().get_int_var(0);
-            if game_data
-                .motion_manager
-                .text_manager
-                .should_block_on_print(id, global0, ctrl_down, pulse)
-            {
-                let tid = game_data.get_current_thread();
-                game_data
-                    .motion_manager
-                    .text_manager
-                    .arm_sync_print_wait(id, tid);
-                game_data.thread_wrapper.thread_text_wait(tid);
-                game_data.thread_wrapper.should_break();
-            }
-
-            let first = game_data
-                .motion_manager
-                .text_manager
-                .mark_readed_text_first(*addr);
-            if first {
-                Ok(Variant::True)
-            } else {
-                Ok(Variant::Nil)
-            }
-        }
+    let (raw_text, const_addr) = match content {
+        Variant::String(s) => (s.as_str(), None),
+        Variant::ConstString(s, addr) => (s.as_str(), Some(*addr)),
         _ => {
             log::error!("text_print: invalid content type");
+            return Ok(Variant::Nil);
+        }
+    };
+
+    let translated = game_data.text_hook().and_then(|hook| {
+        let addr_id = const_addr.map(|addr| addr.to_string());
+        hook.resolve_text(raw_text, addr_id.as_deref())
+    });
+    let effective_text = translated.as_deref().unwrap_or(raw_text);
+
+    if effective_text.len() >= MAX_TEXT_PRINT_BYTES {
+        log::error!(
+            "text_print: content length {} >= {} is not supported",
+            effective_text.len(),
+            MAX_TEXT_PRINT_BYTES
+        );
+        return Ok(Variant::Nil);
+    }
+
+    // Const-string prints like a normal string AND marks a bitmap by its offset.
+    // IMPORTANT: without uploading the updated slot buffer, the visible text stays stale
+    // (typically still the cleared TextBuff), which makes the message window appear empty.
+    game_data
+        .motion_manager
+        .text_manager
+        .set_text_content(id, effective_text);
+    super::legacy::on_legacy_text_print(effective_text, id);
+    let _ = game_data
+        .motion_manager
+        .text_upload_slot(id, &game_data.fontface_manager, true);
+    let ctrl_down = (game_data.inputs_manager.get_input_state()
+        & (1u32 << (KeyCode::Ctrl as u32)))
+        != 0;
+    let pulse = game_data.inputs_manager.peek_control_pulse();
+    let global0 = GLOBAL.lock().unwrap().get_int_var(0);
+    if game_data
+        .motion_manager
+        .text_manager
+        .should_block_on_print(id, global0, ctrl_down, pulse)
+    {
+        let tid = game_data.get_current_thread();
+        game_data
+            .motion_manager
+            .text_manager
+            .arm_sync_print_wait(id, tid);
+        game_data.thread_wrapper.thread_text_wait(tid);
+        game_data.thread_wrapper.should_break();
+    }
+
+    if let Some(addr) = const_addr {
+        let first = game_data
+            .motion_manager
+            .text_manager
+            .mark_readed_text_first(addr);
+        if first {
+            Ok(Variant::True)
+        } else {
             Ok(Variant::Nil)
         }
+    } else {
+        Ok(Variant::Nil)
     }
 }
 
@@ -1270,5 +1253,186 @@ impl super::Syscaller for TextRepaint {
             .motion_manager
             .text_reprint(&game_data.fontface_manager);
         Ok(Variant::Nil)
+    }
+}
+
+#[cfg(all(test, not(feature = "no_std"), feature = "external-font"))]
+mod text_hook_syscall_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    use crate::font::Font;
+    use crate::subsystem::components::syscalls::history::{history_get, history_set};
+    use crate::subsystem::components::syscalls::legacy::{
+        text_data_get, text_data_set, text_history,
+    };
+    use crate::subsystem::resources::text_manager::build_minimal_test_ttf;
+    use crate::text_hook::{
+        TextHook, TEXT_HOOK_FLAG_FONT_PRIORITY, TEXT_HOOK_MAGIC, TEXT_HOOK_VERSION,
+    };
+
+    fn encode_hook(
+        font_priority: bool,
+        speakers: &[(&str, &str)],
+        by_id: &[(&str, &str)],
+        by_text: &[(&str, &str)],
+    ) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(TEXT_HOOK_MAGIC);
+        out.extend_from_slice(&TEXT_HOOK_VERSION.to_le_bytes());
+        let flags = if font_priority {
+            TEXT_HOOK_FLAG_FONT_PRIORITY
+        } else {
+            0
+        };
+        out.extend_from_slice(&flags.to_le_bytes());
+        for section in [speakers, by_id, by_text] {
+            out.extend_from_slice(&(section.len() as u32).to_le_bytes());
+            for &(key, val) in section {
+                out.extend_from_slice(&(key.len() as u32).to_le_bytes());
+                out.extend_from_slice(key.as_bytes());
+                out.extend_from_slice(&(val.len() as u32).to_le_bytes());
+                out.extend_from_slice(val.as_bytes());
+            }
+        }
+        out
+    }
+
+    fn setup_game_data(hook: TextHook) -> GameData {
+        let mut gd = GameData::default();
+        let font_bytes = build_minimal_test_ttf("DefaultSC", &[0x0041, 0x4E2D, 0x6C49], 500);
+        gd.fontface_manager_mut()
+            .set_default_font(Font::from_vec(font_bytes).expect("minimal ttf"));
+        gd.set_text_hook(Some(Arc::new(hook)));
+        text_buff(&mut gd, &Variant::Int(0), &Variant::Int(640), &Variant::Int(240)).unwrap();
+        gd
+    }
+
+    #[test]
+    fn text_print_translates_long_utf8_chinese_preserves_read_bitmap_and_skips_display_map() {
+        let long_cn = "汉".repeat(220); // 660 UTF-8 bytes (> 512, < 4096)
+        assert!(long_cn.len() > 512);
+        let payload = encode_hook(
+            true,
+            &[("Alice", "爱丽丝")],
+            &[("0x1234", "按地址译文")],
+            &[
+                ("long_jp", &long_cn),
+                ("おはよう。", "早上好。"),
+                ("早上好。", "不应二次翻译"),
+            ],
+        );
+        let hook = TextHook::parse(&payload).expect("valid hook");
+        let mut gd = setup_game_data(hook);
+
+        // Configure a Japanese UIF replace_chars rule that would corrupt '汉' if not suppressed.
+        let mut uif_map = alloc::collections::BTreeMap::new();
+        uif_map.insert('汉', '壊');
+        gd.motion_manager_mut()
+            .text_manager_mut()
+            .set_display_char_map(uif_map);
+
+        // 1. ConstString translating to >512-byte UTF-8 Chinese must not be dropped,
+        //    must not be mangled by display_char_map, and must preserve mark_readed_text_first.
+        let first = text_print(
+            &mut gd,
+            &Variant::Int(0),
+            &Variant::ConstString("long_jp".into(), 0x2000),
+        )
+        .unwrap();
+        assert!(matches!(first, Variant::True));
+        assert_eq!(gd.motion_manager().text_manager().text_content(0), long_cn);
+
+        let second = text_print(
+            &mut gd,
+            &Variant::Int(0),
+            &Variant::ConstString("long_jp".into(), 0x2000),
+        )
+        .unwrap();
+        assert!(second.is_nil());
+
+        // 2. Variant::String > 512 bytes directly.
+        text_print(
+            &mut gd,
+            &Variant::Int(0),
+            &Variant::String(long_cn.clone()),
+        )
+        .unwrap();
+        assert_eq!(gd.motion_manager().text_manager().text_content(0), long_cn);
+
+        // 3. ConstString addr matches hex by_id entry.
+        let id_first = text_print(
+            &mut gd,
+            &Variant::Int(0),
+            &Variant::ConstString("anything".into(), 0x1234),
+        )
+        .unwrap();
+        assert!(matches!(id_first, Variant::True));
+        assert_eq!(
+            gd.motion_manager().text_manager().text_content(0),
+            "按地址译文"
+        );
+
+        // 4. HistorySet translates speaker & content; re-printing from HistoryGet
+        //    does NOT double-translate.
+        history_set(&mut gd, &Variant::Int(0), &Variant::String("Alice".into())).unwrap();
+        history_set(
+            &mut gd,
+            &Variant::Int(1),
+            &Variant::ConstString("おはよう。".into(), 0x3000),
+        )
+        .unwrap();
+        history_set(&mut gd, &Variant::Nil, &Variant::Nil).unwrap();
+
+        let hist_name = history_get(&mut gd, &Variant::Int(0), &Variant::Int(0)).unwrap();
+        let hist_content = history_get(&mut gd, &Variant::Int(1), &Variant::Int(0)).unwrap();
+        assert_eq!(hist_name.as_string().map(String::as_str), Some("爱丽丝"));
+        assert_eq!(hist_content.as_string().map(String::as_str), Some("早上好。"));
+
+        text_print(&mut gd, &Variant::Int(0), &hist_content).unwrap();
+        assert_eq!(
+            gd.motion_manager().text_manager().text_content(0),
+            "早上好。"
+        );
+
+        // 5. Legacy TextDataSet key 0 translates text while leaving key 1 untouched.
+        text_history(
+            &Variant::Int(7),
+            &Variant::True,
+            &Variant::Nil,
+            &Variant::Nil,
+        )
+        .unwrap();
+        text_data_set(
+            &gd,
+            &Variant::Int(7),
+            &Variant::Int(0),
+            &Variant::ConstString("anything".into(), 0x1234),
+        )
+        .unwrap();
+        text_data_set(
+            &gd,
+            &Variant::Int(7),
+            &Variant::Int(1),
+            &Variant::String("おはよう。".into()),
+        )
+        .unwrap();
+        text_buff(&mut gd, &Variant::Int(7), &Variant::Int(320), &Variant::Int(120)).unwrap();
+        text_print(&mut gd, &Variant::Int(7), &Variant::String("raw".into())).unwrap();
+
+        assert_eq!(
+            text_data_get(&Variant::Int(7), &Variant::Int(0), &Variant::Int(0))
+                .unwrap()
+                .as_string()
+                .map(String::as_str),
+            Some("按地址译文")
+        );
+        assert_eq!(
+            text_data_get(&Variant::Int(7), &Variant::Int(0), &Variant::Int(1))
+                .unwrap()
+                .as_string()
+                .map(String::as_str),
+            Some("おはよう。")
+        );
     }
 }

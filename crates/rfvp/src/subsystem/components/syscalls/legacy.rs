@@ -588,7 +588,12 @@ pub fn sound_pan(game_data: &mut GameData, channel: &Variant, pan: &Variant) -> 
     Ok(Variant::Nil)
 }
 
-pub fn text_data_set(text_id: &Variant, key: &Variant, value: &Variant) -> Result<Variant> {
+pub fn text_data_set(
+    game_data: &GameData,
+    text_id: &Variant,
+    key: &Variant,
+    value: &Variant,
+) -> Result<Variant> {
     let Some(text_id) = text_id.as_int() else {
         return Ok(Variant::Nil);
     };
@@ -599,10 +604,29 @@ pub fn text_data_set(text_id: &Variant, key: &Variant, value: &Variant) -> Resul
         return Ok(Variant::Nil);
     };
 
+    let resolved_slot0 = if key == 0 {
+        match value {
+            Variant::String(s) => game_data
+                .text_hook()
+                .and_then(|hook| hook.resolve_text(s, None))
+                .map(Variant::String),
+            Variant::ConstString(s, addr) => {
+                let addr_id = addr.to_string();
+                game_data
+                    .text_hook()
+                    .and_then(|hook| hook.resolve_text(s, Some(&addr_id)))
+                    .map(Variant::String)
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
+
     let mut states = LEGACY_TEXT_STATE.lock().unwrap();
     let state = states.entry(text_id).or_default();
     match key {
-        0 => state.pending_slot0 = value.clone(),
+        0 => state.pending_slot0 = resolved_slot0.unwrap_or_else(|| value.clone()),
         1 => state.pending_slot1 = value.clone(),
         _ => {}
     }
@@ -792,7 +816,8 @@ simple_syscaller!(
 );
 simple_syscaller!(
     TextDataSet,
-    |_game_data: &mut GameData, args: &[Variant]| text_data_set(
+    |game_data: &mut GameData, args: &[Variant]| text_data_set(
+        game_data,
         get_var!(args, 0),
         get_var!(args, 1),
         get_var!(args, 2)

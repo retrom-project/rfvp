@@ -169,6 +169,7 @@ async function start(message) {
     message.textEncoding || "auto",
     message.sampleRate || 48000,
     canvas,
+    message.textHook ? new Uint8Array(message.textHook) : null,
   );
   usesGpu = Boolean(engine.uses_gpu());
   lastWidth = engine.width();

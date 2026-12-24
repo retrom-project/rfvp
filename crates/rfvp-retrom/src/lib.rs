@@ -38,6 +38,7 @@ use rfvp::subsystem::resources::vfs::Vfs;
 use rfvp::subsystem::resources::window::Window as EngineWindow;
 use rfvp::subsystem::save_state::SaveStateSnapshotV1;
 use rfvp::subsystem::world::GameData;
+use rfvp::text_hook::TextHook;
 use rfvp::vm_runner::VmRunner;
 use wasm_bindgen::prelude::*;
 
@@ -155,6 +156,7 @@ fn fnv1a(bytes: &[u8]) -> u64 {
 }
 
 impl RfvpSession {
+    #[allow(clippy::too_many_arguments)]
     pub fn create(
         files: Vec<(String, u64)>,
         restored_saves: Vec<(String, Vec<u8>)>,
@@ -163,10 +165,19 @@ impl RfvpSession {
         sample_rate: u32,
         reader: Arc<dyn RemoteReader>,
         save_storage: Arc<SaveOverlayStorage>,
+        text_hook_bytes: Option<Vec<u8>>,
         #[cfg(target_arch = "wasm32")] canvas: JsValue,
     ) -> Result<Self> {
         let default_font = Font::from_vec(font_bytes)
             .map_err(|e| anyhow::anyhow!("invalid default font bytes: {e}"))?;
+        let text_hook = match text_hook_bytes {
+            Some(bytes) if !bytes.is_empty() => {
+                Some(Arc::new(TextHook::parse(&bytes).map_err(|e| {
+                    anyhow::anyhow!("invalid RTXTTHK1 text hook payload: {e}")
+                })?))
+            }
+            _ => None,
+        };
         reset_legacy_ui_state();
 
         let storage = Arc::new(RemoteStorage::new(files, reader));
@@ -258,6 +269,13 @@ impl RfvpSession {
             }
         }
         let _ = game_data.fontface_manager_mut().init_fontface();
+        if let Some(hook) = text_hook {
+            let prefer_default = hook.font_priority();
+            game_data
+                .fontface_manager_mut()
+                .set_prefer_default_font(prefer_default);
+            game_data.set_text_hook(Some(hook));
+        }
 
         game_data
             .save_manager_mut()
@@ -722,6 +740,7 @@ impl WebEngine {
         text_encoding: &str,
         sample_rate: u32,
         canvas: JsValue,
+        text_hook_bytes: Option<Vec<u8>>,
     ) -> Result<WebEngine, JsValue> {
         #[cfg(target_arch = "wasm32")]
         console_error_panic_hook::set_once();
@@ -766,6 +785,7 @@ impl WebEngine {
             sample_rate,
             reader,
             save_storage,
+            text_hook_bytes,
             canvas,
         )
         .map_err(|e| JsValue::from_str(&format!("RFVP_BOOT_FAILED: {e:#}")))?;
@@ -781,6 +801,7 @@ impl WebEngine {
                 sample_rate,
                 reader,
                 save_storage,
+                text_hook_bytes,
             )
             .map_err(|e| JsValue::from_str(&format!("RFVP_BOOT_FAILED: {e:#}")))?
         };
@@ -1452,6 +1473,296 @@ mod tests {
                 ("save/rfvp_s900.bin".to_string(), true),
                 ("save/rfvp_s001.bin".to_string(), true),
             ]
+        );
+    }
+
+    fn minimal_test_ttf_bytes(family_name: &str, codepoints: &[u16], advance_units: u16) -> Vec<u8> {
+        fn pad4(buf: &mut Vec<u8>) {
+            while buf.len() % 4 != 0 {
+                buf.push(0);
+            }
+        }
+        let mut sorted = codepoints.to_vec();
+        sorted.sort_unstable();
+        sorted.dedup();
+        let num_glyphs = (sorted.len() + 1) as u16;
+        let seg_count = sorted.len() + 1;
+        let seg_count_x2 = (seg_count * 2) as u16;
+        let mut entry_selector = 0u16;
+        let mut pow2 = 1usize;
+        while pow2 * 2 <= seg_count {
+            pow2 *= 2;
+            entry_selector += 1;
+        }
+        let search_range = (pow2 * 2) as u16;
+        let range_shift = seg_count_x2.saturating_sub(search_range);
+        let subtable_len = (16 + seg_count * 8) as u16;
+        let mut cmap = Vec::new();
+        cmap.extend_from_slice(&0u16.to_be_bytes());
+        cmap.extend_from_slice(&1u16.to_be_bytes());
+        cmap.extend_from_slice(&3u16.to_be_bytes());
+        cmap.extend_from_slice(&1u16.to_be_bytes());
+        cmap.extend_from_slice(&12u32.to_be_bytes());
+        cmap.extend_from_slice(&4u16.to_be_bytes());
+        cmap.extend_from_slice(&subtable_len.to_be_bytes());
+        cmap.extend_from_slice(&0u16.to_be_bytes());
+        cmap.extend_from_slice(&seg_count_x2.to_be_bytes());
+        cmap.extend_from_slice(&search_range.to_be_bytes());
+        cmap.extend_from_slice(&entry_selector.to_be_bytes());
+        cmap.extend_from_slice(&range_shift.to_be_bytes());
+        for &cp in &sorted {
+            cmap.extend_from_slice(&cp.to_be_bytes());
+        }
+        cmap.extend_from_slice(&0xFFFFu16.to_be_bytes());
+        cmap.extend_from_slice(&0u16.to_be_bytes());
+        for &cp in &sorted {
+            cmap.extend_from_slice(&cp.to_be_bytes());
+        }
+        cmap.extend_from_slice(&0xFFFFu16.to_be_bytes());
+        for (idx, &cp) in sorted.iter().enumerate() {
+            let delta = ((idx + 1) as u16).wrapping_sub(cp) as i16;
+            cmap.extend_from_slice(&delta.to_be_bytes());
+        }
+        cmap.extend_from_slice(&1i16.to_be_bytes());
+        for _ in 0..seg_count {
+            cmap.extend_from_slice(&0u16.to_be_bytes());
+        }
+        let glyf = vec![0u8; 4];
+        let mut head = vec![0u8; 54];
+        head[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        head[4..8].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        head[12..16].copy_from_slice(&0x5F0F_3CF5u32.to_be_bytes());
+        head[18..20].copy_from_slice(&1000u16.to_be_bytes());
+        head[38..40].copy_from_slice(&(-200i16).to_be_bytes());
+        head[40..42].copy_from_slice(&1000i16.to_be_bytes());
+        head[42..44].copy_from_slice(&800i16.to_be_bytes());
+        head[46..48].copy_from_slice(&8u16.to_be_bytes());
+        head[48..50].copy_from_slice(&2i16.to_be_bytes());
+        let mut hhea = vec![0u8; 36];
+        hhea[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        hhea[4..6].copy_from_slice(&800i16.to_be_bytes());
+        hhea[6..8].copy_from_slice(&(-200i16).to_be_bytes());
+        hhea[10..12].copy_from_slice(&advance_units.to_be_bytes());
+        hhea[18..20].copy_from_slice(&1i16.to_be_bytes());
+        hhea[34..36].copy_from_slice(&num_glyphs.to_be_bytes());
+        let mut hmtx = Vec::with_capacity(num_glyphs as usize * 4);
+        for _ in 0..num_glyphs {
+            hmtx.extend_from_slice(&advance_units.to_be_bytes());
+            hmtx.extend_from_slice(&0i16.to_be_bytes());
+        }
+        let loca = vec![0u8; (num_glyphs as usize + 1) * 2];
+        let mut maxp = vec![0u8; 32];
+        maxp[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        maxp[4..6].copy_from_slice(&num_glyphs.to_be_bytes());
+        let mut utf16 = Vec::new();
+        for unit in family_name.encode_utf16() {
+            utf16.extend_from_slice(&unit.to_be_bytes());
+        }
+        let mut name = Vec::new();
+        name.extend_from_slice(&0u16.to_be_bytes());
+        name.extend_from_slice(&1u16.to_be_bytes());
+        name.extend_from_slice(&18u16.to_be_bytes());
+        name.extend_from_slice(&3u16.to_be_bytes());
+        name.extend_from_slice(&1u16.to_be_bytes());
+        name.extend_from_slice(&0x0409u16.to_be_bytes());
+        name.extend_from_slice(&1u16.to_be_bytes());
+        name.extend_from_slice(&(utf16.len() as u16).to_be_bytes());
+        name.extend_from_slice(&0u16.to_be_bytes());
+        name.extend_from_slice(&utf16);
+        let tables: [(&[u8; 4], Vec<u8>); 8] = [
+            (b"cmap", cmap),
+            (b"glyf", glyf),
+            (b"head", head),
+            (b"hhea", hhea),
+            (b"hmtx", hmtx),
+            (b"loca", loca),
+            (b"maxp", maxp),
+            (b"name", name),
+        ];
+        let mut out = Vec::new();
+        out.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+        out.extend_from_slice(&(tables.len() as u16).to_be_bytes());
+        out.extend_from_slice(&(8u16 * 16).to_be_bytes());
+        out.extend_from_slice(&3u16.to_be_bytes());
+        out.extend_from_slice(&0u16.to_be_bytes());
+        let dir_start = out.len();
+        out.resize(dir_start + tables.len() * 16, 0);
+        for (idx, (tag, data)) in tables.iter().enumerate() {
+            pad4(&mut out);
+            let offset = out.len() as u32;
+            let len = data.len() as u32;
+            out.extend_from_slice(data);
+            let rec = dir_start + idx * 16;
+            out[rec..rec + 4].copy_from_slice(*tag);
+            out[rec + 8..rec + 12].copy_from_slice(&offset.to_be_bytes());
+            out[rec + 12..rec + 16].copy_from_slice(&len.to_be_bytes());
+        }
+        pad4(&mut out);
+        out
+    }
+
+    fn encode_test_text_hook(
+        font_priority: bool,
+        speakers: &[(&str, &str)],
+        by_id: &[(&str, &str)],
+        by_text: &[(&str, &str)],
+    ) -> Vec<u8> {
+        use rfvp::text_hook::{
+            TEXT_HOOK_FLAG_FONT_PRIORITY, TEXT_HOOK_MAGIC, TEXT_HOOK_VERSION,
+        };
+        let mut out = Vec::new();
+        out.extend_from_slice(TEXT_HOOK_MAGIC);
+        out.extend_from_slice(&TEXT_HOOK_VERSION.to_le_bytes());
+        let flags = if font_priority {
+            TEXT_HOOK_FLAG_FONT_PRIORITY
+        } else {
+            0
+        };
+        out.extend_from_slice(&flags.to_le_bytes());
+        for section in [speakers, by_id, by_text] {
+            out.extend_from_slice(&(section.len() as u32).to_le_bytes());
+            for &(k, v) in section {
+                out.extend_from_slice(&(k.len() as u32).to_le_bytes());
+                out.extend_from_slice(k.as_bytes());
+                out.extend_from_slice(&(v.len() as u32).to_le_bytes());
+                out.extend_from_slice(v.as_bytes());
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn session_installs_text_hook_font_priority_and_rejects_invalid_rtxtthk1() {
+        let (sjis_title, _, _) = encoding_rs::SHIFT_JIS.encode("星空のメモリア");
+        let (sjis_line, _, _) = encoding_rs::SHIFT_JIS.encode("おはようございます。");
+        let hcb = build_synthetic_hcb(&sjis_title, &[&sjis_line]);
+        let default_ttf = minimal_test_ttf_bytes("DefaultSC", &[0x0041, 0x4E2D], 500);
+        let game_ttf = minimal_test_ttf_bytes("GameFont", &[0x0041, 0x4E2D], 750);
+        let uif_json = br#"{
+            "text_processor": {
+                "enable": true,
+                "rules": [
+                    {"type": "replace_chars", "source_chars": "\u4e2d", "target_chars": "X"}
+                ]
+            }
+        }"#
+        .to_vec();
+
+        let mut data = HashMap::new();
+        data.insert(0u32, hcb.clone());
+        data.insert(1u32, game_ttf.clone());
+        data.insert(2u32, uif_json.clone());
+        let files = vec![
+            ("game.hcb".to_string(), hcb.len() as u64),
+            ("font/game.ttf".to_string(), game_ttf.len() as u64),
+            ("uif_config.json".to_string(), uif_json.len() as u64),
+        ];
+
+        // Invalid RTXTTHK1 fails boot cleanly.
+        let err = RfvpSession::create(
+            files.clone(),
+            vec![],
+            default_ttf.clone(),
+            "auto",
+            48000,
+            Arc::new(MemReader(data.clone())),
+            Arc::new(SaveOverlayStorage::new_memory(vec![])),
+            Some(b"NOT_A_VALID_TEXT_HOOK".to_vec()),
+        )
+        .err()
+        .expect("invalid RTXTTHK1 must fail boot");
+        assert!(format!("{err:#}").contains("RTXTTHK1"));
+
+        // Valid RTXTTHK1 with font_priority=true installs TextHook, enables prefer_default_font,
+        // and suppresses Japanese uif_config display_char_map.
+        let hook_bytes =
+            encode_test_text_hook(true, &[], &[], &[("おはようございます。", "早上好。")]);
+        let session = RfvpSession::create(
+            files,
+            vec![],
+            default_ttf,
+            "auto",
+            48000,
+            Arc::new(MemReader(data)),
+            Arc::new(SaveOverlayStorage::new_memory(vec![])),
+            Some(hook_bytes),
+        )
+        .expect("valid RTXTTHK1 session");
+
+        assert!(session.game_data.text_hook().is_some());
+        assert!(session.game_data.fontface_manager().prefer_default_font());
+        assert_eq!(
+            session
+                .game_data
+                .fontface_manager()
+                .get_font(0)
+                .metrics('中', 20.0)
+                .advance_width,
+            10.0
+        );
+        assert_eq!(
+            session
+                .game_data
+                .motion_manager()
+                .text_manager()
+                .remap_display_text("中"),
+            "中"
+        );
+    }
+
+    #[test]
+    fn legacy_save_modal_translates_display_label_while_keeping_sjis_save_bytes_intact() {
+        use rfvp::host_api::RfvpStorage;
+        use rfvp::subsystem::resources::save_manager::SaveItem;
+
+        let overlay = Arc::new(SaveOverlayStorage::new_memory(vec![]));
+        let mut gd = GameData::default();
+        gd.set_nls(Nls::ShiftJIS);
+        gd.save_manager_mut().set_storage(Some(overlay.clone()));
+        gd.save_manager_mut().set_thumb_size(4, 4);
+
+        let hook_bytes =
+            encode_test_text_hook(true, &[], &[], &[("第１章　星空", "第一章 星空")]);
+        gd.set_text_hook(Some(Arc::new(TextHook::parse(&hook_bytes).unwrap())));
+
+        // Persist original Shift-JIS scene title via SaveManager (must stay Shift-JIS on disk).
+        gd.save_manager_mut()
+            .set_current_scene_title("第１章　星空".to_string());
+        gd.save_manager_mut()
+            .set_current_title("星空のメモリア".to_string());
+        gd.save_manager_mut().set_wall_time(Some(WallTime {
+            year: 2026,
+            month: 12,
+            day: 24,
+            day_of_week: 4,
+            hour: 21,
+            minute: 30,
+        }));
+        gd.save_manager_mut()
+            .request_direct_save_write_with_kind(0, true);
+        let vm = VmRunner::new(ThreadManager::new());
+        gd.save_manager_mut()
+            .set_pending_vm_snapshot(vm.thread_manager().capture_snapshot_v1());
+        let state = SaveStateSnapshotV1::capture(&mut gd);
+        let thumb: Vec<u8> = [0u8, 0, 0, 255].repeat(16);
+        gd.save_manager_mut()
+            .finalize_save_write(Nls::ShiftJIS, 4, 4, &thumb, Some(&state))
+            .unwrap();
+        gd.save_manager_mut().consume_save_write_result();
+        gd.save_manager_mut()
+            .refresh_all_savedata(Nls::ShiftJIS)
+            .unwrap();
+
+        // Persisted bytes still decode cleanly as Shift-JIS original title.
+        let saved_bytes = overlay.read("save/rfvp_s000.bin").unwrap();
+        let decoded = SaveItem::load_from_mem(&saved_bytes, Nls::ShiftJIS).unwrap();
+        assert_eq!(decoded.scene_title, "第１章　星空");
+
+        // LegacySaveLoadModal renders the translated display label without altering persisted bytes.
+        let label = LegacySaveLoadModal::format_slot_label(&gd, 0);
+        assert!(
+            label.contains("第一章 星空"),
+            "expected translated legacy save label, got: {label}"
         );
     }
 }

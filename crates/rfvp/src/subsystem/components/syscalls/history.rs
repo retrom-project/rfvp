@@ -33,15 +33,31 @@ pub fn history_set(game_data: &mut GameData, fnid: &Variant, value: &Variant) ->
     match id.try_into() {
         Ok(HistoryFunction::Name) => match value.as_string() {
             Some(value) => {
-                game_data.history_manager.set_name(value.to_owned());
+                let resolved = game_data
+                    .text_hook()
+                    .and_then(|hook| hook.resolve_speaker(value))
+                    .unwrap_or_else(|| value.to_owned());
+                game_data.history_manager.set_name(resolved);
             }
             _ => {
                 log::error!("history_set: unexpected value for set_name : {:?}", value);
             }
         },
-        Ok(HistoryFunction::Content) => match value.as_string() {
-            Some(value) => {
-                game_data.history_manager.set_content(value.to_owned());
+        Ok(HistoryFunction::Content) => match value {
+            Variant::String(s) => {
+                let resolved = game_data
+                    .text_hook()
+                    .and_then(|hook| hook.resolve_text(s, None))
+                    .unwrap_or_else(|| s.clone());
+                game_data.history_manager.set_content(resolved);
+            }
+            Variant::ConstString(s, addr) => {
+                let addr_id = addr.to_string();
+                let resolved = game_data
+                    .text_hook()
+                    .and_then(|hook| hook.resolve_text(s, Some(&addr_id)))
+                    .unwrap_or_else(|| s.clone());
+                game_data.history_manager.set_content(resolved);
             }
             _ => {
                 log::error!(

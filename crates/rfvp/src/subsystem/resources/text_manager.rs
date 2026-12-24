@@ -804,6 +804,12 @@ impl FontEnumerator {
         self.forced_font_id
     }
 
+    pub fn set_prefer_default_font(&mut self, _enabled: bool) {}
+
+    pub fn prefer_default_font(&self) -> bool {
+        false
+    }
+
     fn is_font_forced(&self) -> bool {
         self.forced_font_id
             .map(|idx| (idx as usize) < self.fonts.len())
@@ -1111,6 +1117,7 @@ pub struct FontEnumerator {
     system_fontface_id: i32,
     current_font_name: String,
     forced_font_id: Option<i32>,
+    prefer_default_font: bool,
 }
 
 #[cfg(all(not(feature = "no_std"), feature = "external-font"))]
@@ -1129,7 +1136,16 @@ impl FontEnumerator {
             system_fontface_id: FONTFACE_MS_GOTHIC,
             current_font_name: "MS Gothic".to_string(),
             forced_font_id: None,
+            prefer_default_font: false,
         }
+    }
+
+    pub fn set_prefer_default_font(&mut self, enabled: bool) {
+        self.prefer_default_font = enabled;
+    }
+
+    pub fn prefer_default_font(&self) -> bool {
+        self.prefer_default_font
     }
 
     pub fn set_default_font(&mut self, font: Font) {
@@ -1244,6 +1260,9 @@ impl FontEnumerator {
     }
 
     pub fn get_font(&self, id: i32) -> Font {
+        if self.prefer_default_font {
+            return self.require_default();
+        }
         if let Some(idx) = self.forced_font_id {
             if let Some(loaded) = self.fonts.get(idx as usize) {
                 return loaded.font.clone();
@@ -1261,6 +1280,11 @@ impl FontEnumerator {
     }
 
     fn get_font_fallback_set(&self, id: i32) -> FontFallbackSet {
+        if self.prefer_default_font {
+            let primary = self.require_default();
+            let fallbacks = self.fonts.iter().map(|loaded| loaded.font.clone()).collect();
+            return FontFallbackSet::new(primary, Vec::new(), fallbacks);
+        }
         let primary = self.get_font(id);
         let prefer_game_cjk = self.forced_font_id.is_none()
             && matches!(
@@ -1375,6 +1399,12 @@ impl FontEnumerator {
 
     pub fn forced_font_id(&self) -> Option<i32> {
         None
+    }
+
+    pub fn set_prefer_default_font(&mut self, _enabled: bool) {}
+
+    pub fn prefer_default_font(&self) -> bool {
+        false
     }
 
     pub fn init_fontface(&mut self) -> Result<()> {
@@ -3403,6 +3433,9 @@ pub struct TextManager {
     /// `uif_config.json` `replace_chars` rules). Applied only to user-facing display text so
     /// script variables, save payloads, and VFS resource paths keep their exact script bytes.
     display_char_map: alloc::collections::BTreeMap<char, char>,
+    /// Set when an external `TextHook` with active text translation rules is installed so
+    /// Japanese-only `uif_config.json` remappings do not corrupt translated UTF-8 CJK text.
+    display_char_map_suppressed: bool,
 }
 
 impl Default for TextManager {
@@ -3425,6 +3458,7 @@ impl TextManager {
             render_scale: 1.0,
             hidpi_enabled: true,
             display_char_map: alloc::collections::BTreeMap::new(),
+            display_char_map_suppressed: false,
         }
     }
 
@@ -3432,8 +3466,16 @@ impl TextManager {
         self.display_char_map = map;
     }
 
+    pub fn set_display_char_map_suppressed(&mut self, suppressed: bool) {
+        self.display_char_map_suppressed = suppressed;
+    }
+
+    pub fn is_display_char_map_suppressed(&self) -> bool {
+        self.display_char_map_suppressed
+    }
+
     pub fn remap_display_text(&self, text: &str) -> String {
-        if self.display_char_map.is_empty() {
+        if self.display_char_map.is_empty() || self.display_char_map_suppressed {
             return text.to_string();
         }
         text.chars()
@@ -3789,7 +3831,7 @@ impl TextManager {
     }
 
     pub fn set_text_content(&mut self, id: i32, content_text: &str) {
-        if self.display_char_map.is_empty() {
+        if self.display_char_map.is_empty() || self.display_char_map_suppressed {
             self.items[id as usize].parse_content_text(content_text);
         } else {
             let mapped = self.remap_display_text(content_text);
@@ -3826,7 +3868,7 @@ impl TextManager {
         self.items[id as usize].set_suspend(suspend);
     }
     pub fn set_text_suspend_chr(&mut self, id: i32, chrs: &str) {
-        if self.display_char_map.is_empty() {
+        if self.display_char_map.is_empty() || self.display_char_map_suppressed {
             self.items[id as usize].set_line_head_forbidden_chars(chrs);
         } else {
             let mapped = self.remap_display_text(chrs);
@@ -4309,5 +4351,244 @@ mod font_enumerator_tests {
         assert_eq!(fonts.forced_font_id(), None);
 
         assert_eq!(fonts.add_font_file(&dir.join("missing.ttf")), None);
+    }
+}
+
+#[cfg(all(test, not(feature = "no_std"), feature = "external-font"))]
+pub(crate) fn build_minimal_test_ttf(
+    family_name: &str,
+    codepoints: &[u16],
+    advance_units: u16,
+) -> Vec<u8> {
+    fn pad4(buf: &mut Vec<u8>) {
+        while buf.len() % 4 != 0 {
+            buf.push(0);
+        }
+    }
+    fn table_checksum(bytes: &[u8]) -> u32 {
+        let mut sum = 0u32;
+        for chunk in bytes.chunks(4) {
+            let mut b = [0u8; 4];
+            b[..chunk.len()].copy_from_slice(chunk);
+            sum = sum.wrapping_add(u32::from_be_bytes(b));
+        }
+        sum
+    }
+
+    let mut sorted = codepoints.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+    let num_glyphs = (sorted.len() + 1) as u16; // glyph 0 = .notdef
+
+    // 1. cmap (format 4, platform 3 encoding 1)
+    let seg_count = sorted.len() + 1;
+    let seg_count_x2 = (seg_count * 2) as u16;
+    let mut entry_selector = 0u16;
+    let mut pow2 = 1usize;
+    while pow2 * 2 <= seg_count {
+        pow2 *= 2;
+        entry_selector += 1;
+    }
+    let search_range = (pow2 * 2) as u16;
+    let range_shift = seg_count_x2.saturating_sub(search_range);
+    let subtable_len = (16 + seg_count * 8) as u16;
+
+    let mut cmap = Vec::new();
+    cmap.extend_from_slice(&0u16.to_be_bytes()); // version
+    cmap.extend_from_slice(&1u16.to_be_bytes()); // numTables
+    cmap.extend_from_slice(&3u16.to_be_bytes()); // platformID = Windows
+    cmap.extend_from_slice(&1u16.to_be_bytes()); // encodingID = Unicode BMP
+    cmap.extend_from_slice(&12u32.to_be_bytes()); // offset
+    cmap.extend_from_slice(&4u16.to_be_bytes()); // format = 4
+    cmap.extend_from_slice(&subtable_len.to_be_bytes());
+    cmap.extend_from_slice(&0u16.to_be_bytes()); // language
+    cmap.extend_from_slice(&seg_count_x2.to_be_bytes());
+    cmap.extend_from_slice(&search_range.to_be_bytes());
+    cmap.extend_from_slice(&entry_selector.to_be_bytes());
+    cmap.extend_from_slice(&range_shift.to_be_bytes());
+    for &cp in &sorted {
+        cmap.extend_from_slice(&cp.to_be_bytes());
+    }
+    cmap.extend_from_slice(&0xFFFFu16.to_be_bytes());
+    cmap.extend_from_slice(&0u16.to_be_bytes()); // reservedPad
+    for &cp in &sorted {
+        cmap.extend_from_slice(&cp.to_be_bytes());
+    }
+    cmap.extend_from_slice(&0xFFFFu16.to_be_bytes());
+    for (idx, &cp) in sorted.iter().enumerate() {
+        let gid = (idx + 1) as u16;
+        let delta = gid.wrapping_sub(cp) as i16;
+        cmap.extend_from_slice(&delta.to_be_bytes());
+    }
+    cmap.extend_from_slice(&1i16.to_be_bytes());
+    for _ in 0..seg_count {
+        cmap.extend_from_slice(&0u16.to_be_bytes());
+    }
+
+    // 2. glyf (all empty outlines)
+    let glyf = vec![0u8; 4];
+
+    // 3. head (54 bytes, short loca format = 0)
+    let mut head = vec![0u8; 54];
+    head[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+    head[4..8].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+    head[12..16].copy_from_slice(&0x5F0F_3CF5u32.to_be_bytes());
+    head[18..20].copy_from_slice(&1000u16.to_be_bytes()); // unitsPerEm
+    head[38..40].copy_from_slice(&(-200i16).to_be_bytes()); // yMin
+    head[40..42].copy_from_slice(&1000i16.to_be_bytes()); // xMax
+    head[42..44].copy_from_slice(&800i16.to_be_bytes()); // yMax
+    head[46..48].copy_from_slice(&8u16.to_be_bytes()); // lowestRecPPEM
+    head[48..50].copy_from_slice(&2i16.to_be_bytes()); // fontDirectionHint
+
+    // 4. hhea (36 bytes)
+    let mut hhea = vec![0u8; 36];
+    hhea[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+    hhea[4..6].copy_from_slice(&800i16.to_be_bytes()); // ascender
+    hhea[6..8].copy_from_slice(&(-200i16).to_be_bytes()); // descender
+    hhea[10..12].copy_from_slice(&advance_units.to_be_bytes());
+    hhea[18..20].copy_from_slice(&1i16.to_be_bytes()); // caretSlopeRise
+    hhea[34..36].copy_from_slice(&num_glyphs.to_be_bytes());
+
+    // 5. hmtx
+    let mut hmtx = Vec::with_capacity(num_glyphs as usize * 4);
+    for _ in 0..num_glyphs {
+        hmtx.extend_from_slice(&advance_units.to_be_bytes());
+        hmtx.extend_from_slice(&0i16.to_be_bytes());
+    }
+
+    // 6. loca (short format: (num_glyphs + 1) * u16, all 0)
+    let loca = vec![0u8; (num_glyphs as usize + 1) * 2];
+
+    // 7. maxp (version 1.0, 32 bytes)
+    let mut maxp = vec![0u8; 32];
+    maxp[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+    maxp[4..6].copy_from_slice(&num_glyphs.to_be_bytes());
+
+    // 8. name (Windows UTF-16BE family name)
+    let mut utf16 = Vec::new();
+    for unit in family_name.encode_utf16() {
+        utf16.extend_from_slice(&unit.to_be_bytes());
+    }
+    let mut name = Vec::new();
+    name.extend_from_slice(&0u16.to_be_bytes()); // format
+    name.extend_from_slice(&1u16.to_be_bytes()); // count
+    name.extend_from_slice(&18u16.to_be_bytes()); // stringOffset = 6 + 12
+    name.extend_from_slice(&3u16.to_be_bytes()); // platformID = Windows
+    name.extend_from_slice(&1u16.to_be_bytes()); // encodingID = Unicode BMP
+    name.extend_from_slice(&0x0409u16.to_be_bytes()); // languageID = en-US
+    name.extend_from_slice(&1u16.to_be_bytes()); // nameID = Family
+    name.extend_from_slice(&(utf16.len() as u16).to_be_bytes());
+    name.extend_from_slice(&0u16.to_be_bytes()); // offset
+    name.extend_from_slice(&utf16);
+
+    let tables: [(&[u8; 4], Vec<u8>); 8] = [
+        (b"cmap", cmap),
+        (b"glyf", glyf),
+        (b"head", head),
+        (b"hhea", hhea),
+        (b"hmtx", hmtx),
+        (b"loca", loca),
+        (b"maxp", maxp),
+        (b"name", name),
+    ];
+
+    let num_tables = tables.len() as u16;
+    let mut out = Vec::new();
+    out.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+    out.extend_from_slice(&num_tables.to_be_bytes());
+    out.extend_from_slice(&(8u16 * 16).to_be_bytes()); // searchRange for 8
+    out.extend_from_slice(&3u16.to_be_bytes()); // entrySelector for 8
+    out.extend_from_slice(&0u16.to_be_bytes()); // rangeShift for 8
+
+    let dir_start = out.len();
+    out.resize(dir_start + tables.len() * 16, 0);
+
+    for (idx, (tag, data)) in tables.iter().enumerate() {
+        pad4(&mut out);
+        let offset = out.len() as u32;
+        let len = data.len() as u32;
+        let checksum = table_checksum(data);
+        out.extend_from_slice(data);
+
+        let rec = dir_start + idx * 16;
+        out[rec..rec + 4].copy_from_slice(*tag);
+        out[rec + 4..rec + 8].copy_from_slice(&checksum.to_be_bytes());
+        out[rec + 8..rec + 12].copy_from_slice(&offset.to_be_bytes());
+        out[rec + 12..rec + 16].copy_from_slice(&len.to_be_bytes());
+    }
+    pad4(&mut out);
+    out
+}
+
+#[cfg(all(test, not(feature = "no_std"), feature = "external-font"))]
+mod external_font_priority_tests {
+    use super::*;
+
+    #[test]
+    fn prefer_default_font_prioritizes_default_font_with_game_fonts_as_secondary_fallback() {
+        // DefaultSC covers 'A', '中', '文' with advance 500; lacks '★'.
+        let default_bytes = build_minimal_test_ttf("DefaultSC", &[0x0041, 0x4E2D, 0x6587], 500);
+        // GameFont covers 'A', '中', '★' with advance 750; lacks '文'.
+        let game_bytes = build_minimal_test_ttf("GameFont", &[0x0041, 0x4E2D, 0x2605], 750);
+
+        let mut fonts = FontEnumerator::new();
+        fonts.set_default_font(Font::from_vec(default_bytes).expect("default ttf"));
+        let game_id = fonts
+            .add_font_bytes("game.ttf", game_bytes)
+            .expect("game ttf");
+        assert_eq!(game_id, 0);
+        assert_eq!(fonts.get_font_count(), 1);
+        assert_eq!(fonts.get_font_name(0).as_deref(), Some("GameFont"));
+
+        // Default behavior (prefer_default_font = false): requesting game font id=0 uses GameFont.
+        assert!(!fonts.prefer_default_font());
+        assert_eq!(fonts.get_font(0).metrics('中', 20.0).advance_width, 15.0);
+        let normal_set = fonts.get_font_fallback_set(0);
+        assert_eq!(normal_set.for_char('中').metrics('中', 20.0).advance_width, 15.0);
+        assert_eq!(normal_set.for_char('文').metrics('文', 20.0).advance_width, 10.0);
+        assert_eq!(normal_set.for_char('★').metrics('★', 20.0).advance_width, 15.0);
+
+        // Enable prefer_default_font (font_priority = true):
+        fonts.set_current_font_name("GameFont");
+        fonts.set_forced_font(Some(0));
+        fonts.set_prefer_default_font(true);
+        assert!(fonts.prefer_default_font());
+
+        // TextFontCount / TextFontName remain intact.
+        assert_eq!(fonts.get_font_count(), 1);
+        assert_eq!(fonts.get_font_name(0).as_deref(), Some("GameFont"));
+
+        // get_font always returns default_font regardless of id or forced_font_id.
+        for id in [0, FONTFACE_CURRENT, FONTFACE_MS_GOTHIC, FONTFACE_MS_MINCHO] {
+            assert_eq!(fonts.get_font(id).metrics('中', 20.0).advance_width, 10.0);
+        }
+
+        // get_font_fallback_set uses default_font as primary, empties preferred_cjk,
+        // and keeps game fonts as secondary fallbacks for rare symbols.
+        let priority_set = fonts.get_font_fallback_set(0);
+        assert!(priority_set.preferred_cjk.is_empty());
+        assert_eq!(priority_set.fallbacks.len(), 1);
+        assert_eq!(priority_set.primary().metrics('中', 20.0).advance_width, 10.0);
+        assert_eq!(priority_set.for_char('中').metrics('中', 20.0).advance_width, 10.0);
+        assert_eq!(priority_set.for_char('文').metrics('文', 20.0).advance_width, 10.0);
+        assert_eq!(priority_set.for_char('★').metrics('★', 20.0).advance_width, 15.0);
+    }
+
+    #[test]
+    fn display_char_map_suppressed_prevents_remapping_when_text_hook_active() {
+        let mut tm = TextManager::new();
+        let mut map = alloc::collections::BTreeMap::new();
+        map.insert('汉', 'Ｘ');
+        tm.set_display_char_map(map);
+
+        assert_eq!(tm.remap_display_text("汉字"), "Ｘ字");
+        tm.set_text_content(0, "汉字");
+        assert_eq!(tm.text_content(0), "Ｘ字");
+
+        tm.set_display_char_map_suppressed(true);
+        assert!(tm.is_display_char_map_suppressed());
+        assert_eq!(tm.remap_display_text("汉字"), "汉字");
+        tm.set_text_content(0, "汉字");
+        assert_eq!(tm.text_content(0), "汉字");
     }
 }
