@@ -30,9 +30,20 @@ use rfvp_bitmap::{
 };
 
 #[cfg(not(feature = "old_school"))]
-use ab_glyph::{Font as _, FontArc, PxScale, ScaleFont};
+use ab_glyph::{Font as _, FontArc, FontRef, FontVec, PxScale, ScaleFont, VariableFont};
 #[cfg(all(feature = "no_std", not(feature = "old_school")))]
 use core_maths::CoreFloat;
+
+/// Canonical 24-character Simplified Chinese coverage probe.
+///
+/// Combines high-frequency Simplified Chinese characters with uncommon GB2312/GBK
+/// characters (`鲷`, `邋`, `遢`, `骤`) so subsetted fonts that only bundle common
+/// dialogue glyphs are rejected while complete Pan-CJK / SC fonts are preserved.
+pub const SC_COVERAGE_PROBE: &[char] = &[
+    '这', '们', '说', '没', '对', '让', '还', '进',
+    '给', '过', '会', '来', '着', '里', '么', '为',
+    '种', '样', '点', '头', '鲷', '邋', '遢', '骤',
+];
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct FontSettings;
@@ -199,16 +210,22 @@ impl Font {
 impl Font {
     /// Parse a font from a `'static` byte slice (e.g. `include_bytes!`).
     /// Avoids copying the byte slice — uses `ab_glyph::FontRef` internally.
+    /// Variable fonts such as `NotoSansSC[wght].ttf` default to weight 100
+    /// (Thin); pin regular weight 400 when a `wght` axis is present.
     pub fn from_static(bytes: &'static [u8]) -> Result<Self, ab_glyph::InvalidFont> {
+        let mut font = FontRef::try_from_slice(bytes)?;
+        let _ = font.set_variation(b"wght", 400.0);
         Ok(Self {
-            inner: FontArc::try_from_slice(bytes)?,
+            inner: FontArc::from(font),
         })
     }
 
     /// Parse a font from owned bytes (e.g. `fs::read`).
     pub fn from_vec(bytes: Vec<u8>) -> Result<Self, ab_glyph::InvalidFont> {
+        let mut font = FontVec::try_from_vec(bytes)?;
+        let _ = font.set_variation(b"wght", 400.0);
         Ok(Self {
-            inner: FontArc::try_from_vec(bytes)?,
+            inner: FontArc::from(font),
         })
     }
 
@@ -440,6 +457,13 @@ impl Font {
 }
 
 /// Length of the overlap of `[a0, a1)` and `[b0, b1)`.
+impl Font {
+    /// Return whether the font natively covers every character in [`SC_COVERAGE_PROBE`].
+    pub fn supports_simplified_chinese(&self) -> bool {
+        SC_COVERAGE_PROBE.iter().all(|&ch| self.has_glyph(ch))
+    }
+}
+
 #[cfg(feature = "old_school")]
 fn overlap(a0: usize, a1: usize, b0: usize, b1: usize) -> usize {
     a1.min(b1).saturating_sub(a0.max(b0))
@@ -495,5 +519,327 @@ mod old_school_tests {
         let (_metrics, bitmap) = font.rasterize('A', 16.0);
         assert_eq!(bitmap.len(), 16 * 16);
         assert_eq!(bitmap[0], 255);
+    }
+}
+
+#[cfg(all(test, not(feature = "old_school")))]
+pub(crate) mod test_font_builder {
+    use alloc::vec;
+    use alloc::vec::Vec;
+
+    pub(crate) const INCIDENT_ANOMALY_STRINGS: &[&str] = &[
+        "鲷鱼烧",
+        "邋遢",
+        "【Retrom外置简中】ONScripter-Yuri",
+        "『你从以前起就有一位未婚妻。』",
+        "「…欢迎光临星象馆」",
+    ];
+
+    /// Build a self-contained TrueType font with real non-empty rectangular outlines
+    /// `(0, 0)..(xmax, ymax)` for every unique BMP char in `chars`.
+    ///
+    /// When `variable_wght_dx` is `Some(dx)`, adds `fvar` (`wght` axis 100..900,
+    /// default 100 Thin like `NotoSansSC[wght].ttf`) and `gvar` applying `+dx` to the
+    /// right-edge contour points at `wght=900` (so pinning `wght=400` widens the glyph
+    /// by `round(dx * 0.375)` font units).
+    pub(crate) fn build_test_ttf_outlined(
+        family_name: &str,
+        chars: &[char],
+        advance_units: u16,
+        xmax: i16,
+        ymax: i16,
+        variable_wght_dx: Option<i16>,
+    ) -> Vec<u8> {
+        fn pad4(buf: &mut Vec<u8>) {
+            while buf.len() % 4 != 0 {
+                buf.push(0);
+            }
+        }
+        fn table_checksum(bytes: &[u8]) -> u32 {
+            let mut sum = 0u32;
+            for chunk in bytes.chunks(4) {
+                let mut b = [0u8; 4];
+                b[..chunk.len()].copy_from_slice(chunk);
+                sum = sum.wrapping_add(u32::from_be_bytes(b));
+            }
+            sum
+        }
+
+        let mut sorted: Vec<u16> = chars
+            .iter()
+            .filter_map(|&ch| u16::try_from(ch as u32).ok())
+            .collect();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert!(!sorted.is_empty(), "need at least one BMP character");
+
+        let num_glyphs: u16 = 2; // 0 = .notdef, 1 = shared outlined box
+        let seg_count = sorted.len() + 1;
+        let seg_count_x2 = (seg_count * 2) as u16;
+        let entry_selector = seg_count.ilog2() as u16;
+        let search_range = (1u16 << entry_selector) * 2;
+        let range_shift = seg_count_x2 - search_range;
+        let subtable_len = (16 + seg_count * 8) as u16;
+
+        // cmap format 4 mapping every sorted codepoint -> glyph ID 1.
+        let mut cmap = Vec::new();
+        cmap.extend_from_slice(&0u16.to_be_bytes());
+        cmap.extend_from_slice(&1u16.to_be_bytes());
+        cmap.extend_from_slice(&3u16.to_be_bytes());
+        cmap.extend_from_slice(&1u16.to_be_bytes());
+        cmap.extend_from_slice(&12u32.to_be_bytes());
+        cmap.extend_from_slice(&4u16.to_be_bytes());
+        cmap.extend_from_slice(&subtable_len.to_be_bytes());
+        cmap.extend_from_slice(&0u16.to_be_bytes());
+        cmap.extend_from_slice(&seg_count_x2.to_be_bytes());
+        cmap.extend_from_slice(&search_range.to_be_bytes());
+        cmap.extend_from_slice(&entry_selector.to_be_bytes());
+        cmap.extend_from_slice(&range_shift.to_be_bytes());
+        for &cp in &sorted {
+            cmap.extend_from_slice(&cp.to_be_bytes());
+        }
+        cmap.extend_from_slice(&0xFFFFu16.to_be_bytes());
+        cmap.extend_from_slice(&0u16.to_be_bytes());
+        for &cp in &sorted {
+            cmap.extend_from_slice(&cp.to_be_bytes());
+        }
+        cmap.extend_from_slice(&0xFFFFu16.to_be_bytes());
+        for &cp in &sorted {
+            let delta = 1u16.wrapping_sub(cp) as i16;
+            cmap.extend_from_slice(&delta.to_be_bytes());
+        }
+        cmap.extend_from_slice(&1i16.to_be_bytes());
+        for _ in 0..seg_count {
+            cmap.extend_from_slice(&0u16.to_be_bytes());
+        }
+
+        // glyf: glyph 0 empty; glyph 1 is a 4-point closed box (0,0)..(xmax,ymax).
+        let mut glyf = Vec::new();
+        for v in [1i16, 0, 0, xmax, ymax] {
+            glyf.extend_from_slice(&v.to_be_bytes());
+        }
+        glyf.extend_from_slice(&3u16.to_be_bytes()); // endPtsOfContours[0] = 3
+        glyf.extend_from_slice(&0u16.to_be_bytes()); // instructionLength = 0
+        glyf.extend_from_slice(&[0x01u8; 4]); // on-curve, 16-bit signed dx/dy
+        for v in [0i16, xmax, 0, -xmax, 0, 0, ymax, 0] {
+            glyf.extend_from_slice(&v.to_be_bytes());
+        }
+        if glyf.len() % 2 != 0 {
+            glyf.push(0);
+        }
+
+        // head
+        let mut head = vec![0u8; 54];
+        head[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        head[4..8].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        head[12..16].copy_from_slice(&0x5F0F_3CF5u32.to_be_bytes());
+        head[18..20].copy_from_slice(&1000u16.to_be_bytes());
+        head[38..40].copy_from_slice(&(-200i16).to_be_bytes());
+        head[40..42].copy_from_slice(&1000i16.to_be_bytes());
+        head[42..44].copy_from_slice(&800i16.to_be_bytes());
+        head[46..48].copy_from_slice(&8u16.to_be_bytes());
+        head[48..50].copy_from_slice(&2i16.to_be_bytes());
+
+        // hhea
+        let mut hhea = vec![0u8; 36];
+        hhea[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        hhea[4..6].copy_from_slice(&800i16.to_be_bytes());
+        hhea[6..8].copy_from_slice(&(-200i16).to_be_bytes());
+        hhea[10..12].copy_from_slice(&advance_units.to_be_bytes());
+        hhea[18..20].copy_from_slice(&1i16.to_be_bytes());
+        hhea[34..36].copy_from_slice(&num_glyphs.to_be_bytes());
+
+        // hmtx
+        let mut hmtx = Vec::with_capacity(num_glyphs as usize * 4);
+        for _ in 0..num_glyphs {
+            hmtx.extend_from_slice(&advance_units.to_be_bytes());
+            hmtx.extend_from_slice(&0i16.to_be_bytes());
+        }
+
+        // loca (short format: offsets / 2)
+        let mut loca = Vec::new();
+        for off in [0u16, 0, (glyf.len() / 2) as u16] {
+            loca.extend_from_slice(&off.to_be_bytes());
+        }
+
+        // maxp
+        let mut maxp = vec![0u8; 32];
+        maxp[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        maxp[4..6].copy_from_slice(&num_glyphs.to_be_bytes());
+        maxp[6..8].copy_from_slice(&4u16.to_be_bytes());
+        maxp[8..10].copy_from_slice(&1u16.to_be_bytes());
+
+        // name
+        let mut utf16 = Vec::new();
+        for unit in family_name.encode_utf16() {
+            utf16.extend_from_slice(&unit.to_be_bytes());
+        }
+        let mut name = Vec::new();
+        name.extend_from_slice(&0u16.to_be_bytes());
+        name.extend_from_slice(&1u16.to_be_bytes());
+        name.extend_from_slice(&18u16.to_be_bytes());
+        name.extend_from_slice(&3u16.to_be_bytes());
+        name.extend_from_slice(&1u16.to_be_bytes());
+        name.extend_from_slice(&0x0409u16.to_be_bytes());
+        name.extend_from_slice(&1u16.to_be_bytes());
+        name.extend_from_slice(&(utf16.len() as u16).to_be_bytes());
+        name.extend_from_slice(&0u16.to_be_bytes());
+        name.extend_from_slice(&utf16);
+
+        let mut tables: Vec<(&[u8; 4], Vec<u8>)> = vec![(b"cmap", cmap)];
+        if let Some(dx) = variable_wght_dx {
+            // fvar: 1 axis `wght` (min=100, default=100 Thin, max=900).
+            let mut fvar = Vec::new();
+            fvar.extend_from_slice(&1u16.to_be_bytes()); // majorVersion
+            fvar.extend_from_slice(&0u16.to_be_bytes()); // minorVersion
+            fvar.extend_from_slice(&16u16.to_be_bytes()); // axesArrayOffset
+            fvar.extend_from_slice(&2u16.to_be_bytes()); // reserved
+            fvar.extend_from_slice(&1u16.to_be_bytes()); // axisCount
+            fvar.extend_from_slice(&20u16.to_be_bytes()); // axisSize
+            fvar.extend_from_slice(&0u16.to_be_bytes()); // instanceCount
+            fvar.extend_from_slice(&8u16.to_be_bytes()); // instanceSize
+            fvar.extend_from_slice(b"wght");
+            fvar.extend_from_slice(&(100i32 << 16).to_be_bytes()); // minValue
+            fvar.extend_from_slice(&(100i32 << 16).to_be_bytes()); // defaultValue (Thin)
+            fvar.extend_from_slice(&(900i32 << 16).to_be_bytes()); // maxValue
+            fvar.extend_from_slice(&0u16.to_be_bytes()); // flags
+            fvar.extend_from_slice(&256u16.to_be_bytes()); // axisNameID
+            tables.push((b"fvar", fvar));
+
+            tables.push((b"glyf", glyf));
+
+            // gvar: 1 shared tuple at peak +1.0 (wght=900), shifting glyph 1's right-edge
+            // points (indices 1 & 2 out of 4 contour + 4 phantom points = 8 points) by +dx.
+            let mut serialized_deltas = Vec::new();
+            serialized_deltas.push(0x40 | 7); // 8 i16 X deltas
+            for x_delta in [0i16, dx, dx, 0, 0, 0, 0, 0] {
+                serialized_deltas.extend_from_slice(&x_delta.to_be_bytes());
+            }
+            serialized_deltas.push(0x80 | 7); // 8 zero Y deltas
+
+            let mut glyph1_var = Vec::new();
+            glyph1_var.extend_from_slice(&1u16.to_be_bytes()); // tupleVariationCount = 1
+            glyph1_var.extend_from_slice(&8u16.to_be_bytes()); // dataOffset = 4 + 4
+            glyph1_var.extend_from_slice(&(serialized_deltas.len() as u16).to_be_bytes());
+            glyph1_var.extend_from_slice(&0u16.to_be_bytes()); // shared tuple 0, all points
+            glyph1_var.extend_from_slice(&serialized_deltas);
+            if glyph1_var.len() % 2 != 0 {
+                glyph1_var.push(0);
+            }
+
+            let mut gvar = Vec::new();
+            gvar.extend_from_slice(&1u16.to_be_bytes()); // majorVersion
+            gvar.extend_from_slice(&0u16.to_be_bytes()); // minorVersion
+            gvar.extend_from_slice(&1u16.to_be_bytes()); // axisCount
+            gvar.extend_from_slice(&1u16.to_be_bytes()); // sharedTupleCount
+            gvar.extend_from_slice(&26u32.to_be_bytes()); // sharedTuplesOffset (20 + 6)
+            gvar.extend_from_slice(&num_glyphs.to_be_bytes()); // glyphCount = 2
+            gvar.extend_from_slice(&0u16.to_be_bytes()); // flags = short offsets
+            gvar.extend_from_slice(&28u32.to_be_bytes()); // glyphVariationDataArrayOffset (26 + 2)
+            for off in [0u16, 0, (glyph1_var.len() / 2) as u16] {
+                gvar.extend_from_slice(&off.to_be_bytes());
+            }
+            gvar.extend_from_slice(&0x4000i16.to_be_bytes()); // shared tuple: peak +1.0
+            gvar.extend_from_slice(&glyph1_var);
+            tables.push((b"gvar", gvar));
+        } else {
+            tables.push((b"glyf", glyf));
+        }
+
+        tables.extend([
+            (b"head", head),
+            (b"hhea", hhea),
+            (b"hmtx", hmtx),
+            (b"loca", loca),
+            (b"maxp", maxp),
+            (b"name", name),
+        ]);
+        tables.sort_by_key(|(tag, _)| *tag);
+
+        let num_tables = tables.len() as u16;
+        let entry_selector = num_tables.ilog2() as u16;
+        let search_range = (1u16 << entry_selector) * 16;
+        let range_shift = num_tables * 16 - search_range;
+
+        let mut out = Vec::new();
+        out.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+        out.extend_from_slice(&num_tables.to_be_bytes());
+        out.extend_from_slice(&search_range.to_be_bytes());
+        out.extend_from_slice(&entry_selector.to_be_bytes());
+        out.extend_from_slice(&range_shift.to_be_bytes());
+
+        let dir_start = out.len();
+        out.resize(dir_start + tables.len() * 16, 0);
+        for (idx, (tag, data)) in tables.iter().enumerate() {
+            pad4(&mut out);
+            let offset = out.len() as u32;
+            let len = data.len() as u32;
+            let checksum = table_checksum(data);
+            out.extend_from_slice(data);
+            let rec = dir_start + idx * 16;
+            out[rec..rec + 4].copy_from_slice(*tag);
+            out[rec + 4..rec + 8].copy_from_slice(&checksum.to_be_bytes());
+            out[rec + 8..rec + 12].copy_from_slice(&offset.to_be_bytes());
+            out[rec + 12..rec + 16].copy_from_slice(&len.to_be_bytes());
+        }
+        pad4(&mut out);
+        out
+    }
+
+    #[test]
+    fn sc_coverage_probe_and_regular_wght_400_rasterize_incident_strings() {
+        use super::{Font, SC_COVERAGE_PROBE};
+        use ab_glyph::{Font as _, FontVec, PxScale};
+
+        let mut full_chars: Vec<char> = SC_COVERAGE_PROBE.to_vec();
+        for text in INCIDENT_ANOMALY_STRINGS {
+            full_chars.extend(text.chars());
+        }
+        let mut subset_chars: Vec<char> = SC_COVERAGE_PROBE[..20].to_vec();
+        subset_chars.extend(['鱼', '烧', '骤']);
+        let jp_chars: Vec<char> = "あいうえお日本語A".chars().collect();
+
+        // Variable font defaulting to wght=100 (Thin, xmax=120) with +800 dx at wght=900.
+        let var_bytes =
+            build_test_ttf_outlined("NotoSansSCVar", &full_chars, 600, 120, 700, Some(800));
+        let subset_bytes =
+            build_test_ttf_outlined("SubsetSC", &subset_chars, 600, 500, 700, None);
+        let jp_bytes = build_test_ttf_outlined("JpOnly", &jp_chars, 600, 500, 700, None);
+
+        let full_font = Font::from_vec(var_bytes.clone()).expect("variable full SC font");
+        let subset_font = Font::from_vec(subset_bytes).expect("subset SC font");
+        let jp_font = Font::from_vec(jp_bytes).expect("jp font");
+
+        assert!(full_font.supports_simplified_chinese());
+        assert!(!subset_font.supports_simplified_chinese());
+        assert!(!jp_font.supports_simplified_chinese());
+
+        // Compare unpinned ab_glyph wght=100 (Thin) vs Font::from_vec pinned wght=400 (Regular).
+        let thin_raw = FontVec::try_from_vec(var_bytes).expect("raw FontVec");
+        let thin_gid = thin_raw.glyph_id('鲷');
+        let thin_outlined = thin_raw
+            .outline_glyph(thin_gid.with_scale_and_position(PxScale::from(32.0), ab_glyph::point(0.0, 0.0)))
+            .expect("thin outline");
+        let thin_width = (thin_outlined.px_bounds().max.x.ceil()
+            - thin_outlined.px_bounds().min.x.floor()) as usize;
+
+        for text in INCIDENT_ANOMALY_STRINGS {
+            for ch in text.chars() {
+                assert!(full_font.has_glyph(ch), "missing glyph for '{ch}'");
+                let (metrics, bitmap) = full_font.rasterize(ch, 32.0);
+                assert!(
+                    metrics.width > thin_width,
+                    "expected wght=400 width {} > wght=100 thin width {} for '{ch}'",
+                    metrics.width,
+                    thin_width
+                );
+                assert!(metrics.height > 0, "expected height > 0 for '{ch}'");
+                assert!(metrics.advance_width > 0.0, "expected advance > 0 for '{ch}'");
+                assert!(
+                    bitmap.iter().any(|&alpha| alpha > 0),
+                    "expected non-empty alpha raster for '{ch}'"
+                );
+            }
+        }
     }
 }

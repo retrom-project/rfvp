@@ -3,7 +3,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "test": "node --test save-store.test.mjs"
+    "test": "node --test *.test.mjs"
   },
   "devDependencies": {
     "esbuild": "0.25.12"

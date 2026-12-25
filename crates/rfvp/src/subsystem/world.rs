@@ -78,6 +78,7 @@ use crate::subsystem::resources::motion_manager::MotionManager;
 use crate::subsystem::resources::time::Time;
 use crate::subsystem::resources::window::Window;
 use crate::subsystem::scene::SceneController;
+use crate::text_hook::TextHook;
 use crate::utils::ani::{CursorBundle, CustomCursor};
 use crate::utils::stable_hash::{StableHashMap, StableHashSet};
 use atomic_refcell::AtomicRefCell;
@@ -144,6 +145,7 @@ pub struct GameData {
     pub(crate) save_manager: SaveManager,
     pub(crate) nls: Nls,
     pub(crate) memory_cache: Vec<u8>,
+    text_hook: Option<Arc<TextHook>>,
     time: Time,
     scene_controller: SceneController,
     window: Window,
@@ -220,6 +222,7 @@ impl GameData {
         uefi_game_data_stage!("[UEFI] GameData init after save_manager");
         ptr::addr_of_mut!((*dst).nls).write(Nls::default());
         ptr::addr_of_mut!((*dst).memory_cache).write(Vec::new());
+        ptr::addr_of_mut!((*dst).text_hook).write(None);
         ptr::addr_of_mut!((*dst).time).write(Time::default());
         ptr::addr_of_mut!((*dst).scene_controller).write(SceneController::default());
         ptr::addr_of_mut!((*dst).window).write(Window::default());
@@ -267,6 +270,7 @@ impl Default for GameData {
             save_manager: SaveManager::default(),
             nls: Nls::default(),
             memory_cache: Vec::new(),
+            text_hook: None,
             time: Time::default(),
             scene_controller: SceneController::default(),
             window: Window::default(),
@@ -469,6 +473,20 @@ impl GameData {
 
     pub fn set_nls(&mut self, nls: Nls) {
         self.nls = nls;
+    }
+
+    pub fn text_hook(&self) -> Option<&Arc<TextHook>> {
+        self.text_hook.as_ref()
+    }
+
+    pub fn set_text_hook(&mut self, hook: Option<Arc<TextHook>>) {
+        let suppress_display_map = hook
+            .as_ref()
+            .is_some_and(|text_hook| text_hook.has_text_rules());
+        self.motion_manager
+            .text_manager
+            .set_display_char_map_suppressed(suppress_display_map);
+        self.text_hook = hook;
     }
 
     pub fn motion_manager(&self) -> &MotionManager {
