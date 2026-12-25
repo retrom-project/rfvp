@@ -247,19 +247,24 @@ impl RfvpSession {
                 .set_display_char_map(cfg.replace_chars);
         }
         game_data.fontface_manager_mut().set_default_font(default_font.clone());
-        // Only eagerly load small bundled game fonts (<= 4 MiB) so cold ON_DEMAND launch
-        // does not transfer 20+ MiB CJK desktop fonts already covered by the verified OFL font.
+        // Load bundled game fonts up to 32 MiB so Pan-CJK faces (e.g. SourceHanSans /
+        // NotoSansSC, typically 8-17 MiB) are available for SC coverage probing and
+        // rendering while still bounding cold ON_DEMAND launch transfers.
+        const MAX_BUNDLED_GAME_FONT_BYTES: u64 = 32 * 1024 * 1024;
         for dir in ["font", "fonts"] {
             if let Ok(names) = storage.list(dir) {
                 for name in names {
                     let lower = name.to_ascii_lowercase();
-                    if !lower.ends_with(".ttf") && !lower.ends_with(".otf") {
+                    if !(lower.ends_with(".ttf")
+                        || lower.ends_with(".otf")
+                        || lower.ends_with(".ttc"))
+                    {
                         continue;
                     }
                     let rel = format!("{dir}/{name}");
                     if storage
                         .entry_size(&rel)
-                        .is_some_and(|size| size > 0 && size <= 4 * 1024 * 1024)
+                        .is_some_and(|size| size > 0 && size <= MAX_BUNDLED_GAME_FONT_BYTES)
                     {
                         if let Ok(bytes) = storage.read(&rel) {
                             game_data.fontface_manager_mut().add_font_bytes(&name, bytes);
@@ -1764,5 +1769,91 @@ mod tests {
             label.contains("第一章 星空"),
             "expected translated legacy save label, got: {label}"
         );
+    }
+
+    #[test]
+    fn session_loads_pan_cjk_game_font_up_to_32mib_probes_sc_and_rasterizes_incident_strings() {
+        use rfvp::font::SC_COVERAGE_PROBE;
+
+        const INCIDENT_STRINGS: &[&str] = &[
+            "鲷鱼烧",
+            "邋遢",
+            "【Retrom外置简中】ONScripter-Yuri",
+            "『你从以前起就有一位未婚妻。』",
+            "「…欢迎光临星象馆」",
+        ];
+
+        let (sjis_title, _, _) = encoding_rs::SHIFT_JIS.encode("星空のメモリア");
+        let (sjis_line, _, _) = encoding_rs::SHIFT_JIS.encode("おはようございます。");
+        let hcb = build_synthetic_hcb(&sjis_title, &[&sjis_line]);
+
+        let mut full_codepoints: Vec<u16> =
+            SC_COVERAGE_PROBE.iter().map(|&ch| ch as u16).collect();
+        for text in INCIDENT_STRINGS {
+            full_codepoints.extend(text.chars().map(|ch| ch as u16));
+        }
+        let mut subset_codepoints: Vec<u16> = SC_COVERAGE_PROBE[..20]
+            .iter()
+            .map(|&ch| ch as u16)
+            .collect();
+        subset_codepoints.extend(['鱼' as u16, '烧' as u16, '骤' as u16]);
+
+        let default_ttf = minimal_test_ttf_bytes("DefaultSC", &full_codepoints, 500);
+        // Simulate an > 4 MiB Pan-CJK game font (5 MiB padded valid sfnt, <= 32 MiB cap).
+        let mut pan_cjk_ttf = minimal_test_ttf_bytes("SourceHanSansSC", &full_codepoints, 750);
+        pan_cjk_ttf.resize(5 * 1024 * 1024, 0);
+        let subset_ttf = minimal_test_ttf_bytes("SubsetSC", &subset_codepoints, 850);
+
+        let mut data = HashMap::new();
+        data.insert(0u32, hcb.clone());
+        data.insert(1u32, pan_cjk_ttf.clone());
+        data.insert(2u32, subset_ttf.clone());
+        // Entry id 3 declares 33 MiB (> 32 MiB cap) and must never be read.
+        let files = vec![
+            ("game.hcb".to_string(), hcb.len() as u64),
+            ("font/SourceHanSans.otf".to_string(), pan_cjk_ttf.len() as u64),
+            ("font/subset.ttf".to_string(), subset_ttf.len() as u64),
+            ("font/oversized.ttf".to_string(), 33 * 1024 * 1024),
+        ];
+
+        let hook_bytes =
+            encode_test_text_hook(true, &[], &[], &[("おはようございます。", "早上好。")]);
+        let session = RfvpSession::create(
+            files,
+            vec![],
+            default_ttf,
+            "auto",
+            48000,
+            Arc::new(MemReader(data)),
+            Arc::new(SaveOverlayStorage::new_memory(vec![])),
+            Some(hook_bytes),
+        )
+        .expect("session boot with 5 MiB Pan-CJK game font");
+
+        let fm = session.game_data.fontface_manager();
+        assert!(fm.prefer_default_font());
+        // 5 MiB Pan-CJK + small subset font loaded; 33 MiB oversized font skipped.
+        assert_eq!(fm.get_font_count(), 2);
+
+        let full_id = (0..fm.get_font_count())
+            .find(|&id| fm.get_font_name(id).as_deref() == Some("SourceHanSansSC"))
+            .expect("SourceHanSansSC loaded");
+        let subset_id = (0..fm.get_font_count())
+            .find(|&id| fm.get_font_name(id).as_deref() == Some("SubsetSC"))
+            .expect("SubsetSC loaded");
+
+        // Full-SC >4 MiB game font is preserved; subsetted SC game font switches to DefaultSC.
+        assert_eq!(fm.get_font(full_id).metrics('鲷', 20.0).advance_width, 15.0);
+        assert_eq!(fm.get_font(subset_id).metrics('这', 20.0).advance_width, 10.0);
+
+        for text in INCIDENT_STRINGS {
+            for ch in text.chars() {
+                assert!(fm.get_font(full_id).has_glyph(ch), "full_id missing '{ch}'");
+                assert!(
+                    fm.get_font(subset_id).has_glyph(ch),
+                    "default fallback missing '{ch}'"
+                );
+            }
+        }
     }
 }

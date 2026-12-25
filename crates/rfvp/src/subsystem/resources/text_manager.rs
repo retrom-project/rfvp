@@ -307,6 +307,8 @@ struct LoadedFont {
     name: String,
     file_name: String,
     font: Font,
+    #[cfg_attr(not(feature = "external-font"), allow(dead_code))]
+    supports_sc: bool,
 }
 
 #[cfg(not(feature = "no_std"))]
@@ -438,11 +440,13 @@ fn load_font_file(path: &Path) -> Result<Option<LoadedFont>> {
             return Ok(None);
         }
     };
+    let supports_sc = font.supports_simplified_chinese();
 
     Ok(Some(LoadedFont {
         name,
         file_name,
         font,
+        supports_sc,
     }))
 }
 
@@ -1162,7 +1166,13 @@ impl FontEnumerator {
             }
         };
         let file_name = fallback_name.to_string();
-        self.fonts.push(LoadedFont { name, file_name, font });
+        let supports_sc = font.supports_simplified_chinese();
+        self.fonts.push(LoadedFont {
+            name,
+            file_name,
+            font,
+            supports_sc,
+        });
         Some((self.fonts.len() - 1) as i32)
     }
 
@@ -1244,43 +1254,59 @@ impl FontEnumerator {
             .expect("external-font build requires set_default_font before text rendering")
     }
 
-    fn resolve_current_font(&self) -> Font {
+    fn resolve_current_loaded_font(&self) -> Option<&LoadedFont> {
         let cur = self.current_font_name.as_str();
         for loaded in &self.fonts {
             if loaded.matches_name(cur) {
-                return loaded.font.clone();
+                return Some(loaded);
             }
             if let Some(legacy_file_name) = Path::new(cur).file_name().and_then(|x| x.to_str()) {
                 if loaded.matches_name(legacy_file_name) {
-                    return loaded.font.clone();
+                    return Some(loaded);
                 }
+            }
+        }
+        None
+    }
+
+    fn resolve_requested_loaded_font(&self, id: i32) -> Option<&LoadedFont> {
+        if let Some(idx) = self.forced_font_id {
+            if let Some(loaded) = self.fonts.get(idx as usize) {
+                return Some(loaded);
+            }
+        }
+        match id {
+            FONTFACE_CURRENT => self.resolve_current_loaded_font(),
+            _ if id >= 0 => self.fonts.get(id as usize),
+            _ => None,
+        }
+    }
+
+    pub fn get_font(&self, id: i32) -> Font {
+        if let Some(loaded) = self.resolve_requested_loaded_font(id) {
+            if !self.prefer_default_font || loaded.supports_sc {
+                return loaded.font.clone();
             }
         }
         self.require_default()
     }
 
-    pub fn get_font(&self, id: i32) -> Font {
-        if self.prefer_default_font {
-            return self.require_default();
-        }
-        if let Some(idx) = self.forced_font_id {
-            if let Some(loaded) = self.fonts.get(idx as usize) {
-                return loaded.font.clone();
-            }
-        }
-        match id {
-            FONTFACE_CURRENT => self.resolve_current_font(),
-            _ if id >= 0 => self
-                .fonts
-                .get(id as usize)
-                .map(|loaded| loaded.font.clone())
-                .unwrap_or_else(|| self.require_default()),
-            _ => self.require_default(),
-        }
-    }
-
     fn get_font_fallback_set(&self, id: i32) -> FontFallbackSet {
         if self.prefer_default_font {
+            if let Some(loaded) = self.resolve_requested_loaded_font(id) {
+                if loaded.supports_sc {
+                    let mut fallbacks = Vec::with_capacity(self.fonts.len());
+                    if let Some(default) = &self.default_font {
+                        fallbacks.push(default.clone());
+                    }
+                    for other in &self.fonts {
+                        if !core::ptr::eq(other, loaded) {
+                            fallbacks.push(other.font.clone());
+                        }
+                    }
+                    return FontFallbackSet::new(loaded.font.clone(), Vec::new(), fallbacks);
+                }
+            }
             let primary = self.require_default();
             let fallbacks = self.fonts.iter().map(|loaded| loaded.font.clone()).collect();
             return FontFallbackSet::new(primary, Vec::new(), fallbacks);
@@ -4590,5 +4616,147 @@ mod external_font_priority_tests {
         assert_eq!(tm.remap_display_text("汉字"), "汉字");
         tm.set_text_content(0, "汉字");
         assert_eq!(tm.text_content(0), "汉字");
+    }
+
+    #[test]
+    fn prefer_default_font_preserves_full_sc_game_font_and_rejects_subset_or_jp_fonts() {
+        use crate::font::{
+            test_font_builder::{build_test_ttf_outlined, INCIDENT_ANOMALY_STRINGS},
+            SC_COVERAGE_PROBE,
+        };
+
+        let mut full_sc_chars: Vec<char> = SC_COVERAGE_PROBE.to_vec();
+        for text in INCIDENT_ANOMALY_STRINGS {
+            full_sc_chars.extend(text.chars());
+        }
+        let mut default_chars = full_sc_chars.clone();
+        default_chars.extend(['★', 'あ', '日', '本', '語', 'A']);
+
+        // Subsetted SC font: covers first 20 common SC chars + `鱼`/`烧`/`骤`, missing `鲷`/`邋`/`遢`.
+        let mut subset_chars: Vec<char> = SC_COVERAGE_PROBE[..20].to_vec();
+        subset_chars.extend(['鱼', '烧', '骤', '☆']);
+        let jp_chars: Vec<char> = "あいうえお日本語A♪".chars().collect();
+
+        // Variable wght=100..900 default & full-SC game fonts with distinct advance widths.
+        let default_bytes =
+            build_test_ttf_outlined("DefaultSC", &default_chars, 500, 120, 700, Some(800));
+        let full_sc_bytes =
+            build_test_ttf_outlined("FullSCGame", &full_sc_chars, 750, 120, 700, Some(800));
+        let subset_bytes =
+            build_test_ttf_outlined("SubsetSCGame", &subset_chars, 850, 400, 700, None);
+        let jp_bytes = build_test_ttf_outlined("JpOnlyGame", &jp_chars, 900, 400, 700, None);
+
+        let mut fonts = FontEnumerator::new();
+        fonts.set_default_font(Font::from_vec(default_bytes.clone()).expect("default"));
+        let full_id = fonts
+            .add_font_bytes("full_sc.otf", full_sc_bytes.clone())
+            .expect("full sc");
+        let subset_id = fonts
+            .add_font_bytes("subset_sc.ttf", subset_bytes)
+            .expect("subset sc");
+        let jp_id = fonts.add_font_bytes("jp_only.ttf", jp_bytes).expect("jp");
+        fonts.set_prefer_default_font(true);
+
+        // (a) Full-SC game font is preserved under prefer_default_font=true (by id and current name),
+        // while default CJK font remains in the per-glyph fallback chain for rare missing glyphs.
+        assert_eq!(fonts.get_font(full_id).metrics('鲷', 20.0).advance_width, 15.0);
+        fonts.set_current_font_name("FullSCGame");
+        assert_eq!(
+            fonts.get_font(FONTFACE_CURRENT).metrics('鲷', 20.0).advance_width,
+            15.0
+        );
+        let full_set = fonts.get_font_fallback_set(full_id);
+        assert_eq!(full_set.primary().metrics('鲷', 20.0).advance_width, 15.0);
+        assert_eq!(full_set.for_char('鲷').metrics('鲷', 20.0).advance_width, 15.0);
+        assert_eq!(full_set.for_char('邋').metrics('邋', 20.0).advance_width, 15.0);
+        assert_eq!(full_set.for_char('★').metrics('★', 20.0).advance_width, 10.0);
+
+        // Built-in MS Gothic face (not a named SC game font) still resolves to default CJK font.
+        assert_eq!(
+            fonts.get_font(FONTFACE_MS_GOTHIC).metrics('鲷', 20.0).advance_width,
+            10.0
+        );
+
+        // (b) Subsetted SC game font (missing `鲷`/`邋`/`遢`) is rejected -> switches to default CJK.
+        assert_eq!(
+            fonts.get_font(subset_id).metrics('这', 20.0).advance_width,
+            10.0
+        );
+        fonts.set_current_font_name("SubsetSCGame");
+        assert_eq!(
+            fonts.get_font(FONTFACE_CURRENT).metrics('这', 20.0).advance_width,
+            10.0
+        );
+        let subset_set = fonts.get_font_fallback_set(subset_id);
+        assert_eq!(subset_set.for_char('这').metrics('这', 20.0).advance_width, 10.0);
+        assert_eq!(subset_set.for_char('鱼').metrics('鱼', 20.0).advance_width, 10.0);
+        assert_eq!(subset_set.for_char('鲷').metrics('鲷', 20.0).advance_width, 10.0);
+        // Rare symbol only in subset font still falls back cleanly.
+        assert_eq!(subset_set.for_char('☆').metrics('☆', 20.0).advance_width, 17.0);
+
+        // (c) Non-SC / JP-only game font is rejected -> switches to default CJK.
+        assert_eq!(fonts.get_font(jp_id).metrics('あ', 20.0).advance_width, 10.0);
+        let jp_set = fonts.get_font_fallback_set(jp_id);
+        assert_eq!(jp_set.for_char('あ').metrics('あ', 20.0).advance_width, 10.0);
+        assert_eq!(jp_set.for_char('A').metrics('A', 20.0).advance_width, 10.0);
+        // Glyph absent from default still falls back to the game font.
+        assert_eq!(jp_set.for_char('♪').metrics('♪', 20.0).advance_width, 18.0);
+
+        // (d) Incident anomaly strings resolve & rasterize cleanly at regular weight (wght=400).
+        use ab_glyph::{Font as _, FontVec, PxScale};
+        let thin_raw = FontVec::try_from_vec(default_bytes).expect("raw thin font");
+        let thin_gid = thin_raw.glyph_id('鲷');
+        let thin_box = thin_raw
+            .outline_glyph(
+                thin_gid.with_scale_and_position(PxScale::from(32.0), ab_glyph::point(0.0, 0.0)),
+            )
+            .expect("thin outline")
+            .px_bounds();
+        let thin_width = (thin_box.max.x.ceil() - thin_box.min.x.floor()) as usize;
+
+        for text in INCIDENT_ANOMALY_STRINGS {
+            for ch in text.chars() {
+                for set in [&full_set, &subset_set] {
+                    let chosen = set.for_char(ch);
+                    let (metrics, bitmap) = chosen.rasterize(ch, 32.0);
+                    assert!(
+                        metrics.width > thin_width,
+                        "expected regular wght=400 width {} > thin {} for '{ch}'",
+                        metrics.width,
+                        thin_width
+                    );
+                    assert!(metrics.height > 0, "expected height > 0 for '{ch}'");
+                    assert!(
+                        bitmap.iter().any(|&a| a > 0),
+                        "expected non-empty raster for '{ch}'"
+                    );
+                }
+            }
+
+            // End-to-end TextItem rasterization for each incident anomaly string (both
+            // preserved full-SC game font and subset-rejected default CJK font).
+            for font_id in [full_id, subset_id] {
+                let mut tm = TextManager::new();
+                tm.set_text_buff(0, 640, 80);
+                tm.items[0].set_text_font_idx1(font_id);
+                tm.items[0].set_text_size1(24);
+                tm.items[0].set_color1(&ColorItem::white());
+                tm.set_text_content(0, text);
+                tm.items[0]
+                    .rasterize_full(&fonts, &GaijiManager::new())
+                    .expect("rasterize incident text");
+                let lit_pixels = tm.items[0]
+                    .pixel_buffer
+                    .chunks_exact(4)
+                    .filter(|px| px[3] > 0)
+                    .count();
+                assert!(
+                    tm.items[0].surface_width_px > 0
+                        && tm.items[0].surface_height_px > 0
+                        && lit_pixels > 0,
+                    "expected visible rasterized pixels in TextItem (font_id={font_id}) for '{text}'"
+                );
+            }
+        }
     }
 }
