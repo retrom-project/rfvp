@@ -11,10 +11,11 @@ The authoritative baseline, ABI, and immutable release names are in `retrom-fork
   VFS, HCB/BCH parser, `GpuPrimRenderer` via `wgpu` 0.19 WebGL2 + optimized scanline
   `SoftRenderer` fallback, inline streaming MPEG-1/2 & WMV decoders, and `external-font`)
   to `wasm32-unknown-unknown` with `wasm-bindgen 0.2.130`.
-- Game files arrive on demand over Retrom Public Content I/O via a dedicated Web Worker
-  using `SharedArrayBuffer` + `Atomics.wait` (`rfvpReadAt`) with bounded 256 KiB LRU
-  window caching and lookahead range prefetching (`rfvpPrefetchRanges`). Multi-hundred-MB
-  `.bin` archives and `.mpg`/`.wmv` movies are never buffered wholesale into WASM memory.
+- Game files arrive on demand over Retrom Public Content I/O via direct `SYNC_WORKER`
+  channels (`createSyncGroupContentReader`, falling back to `SharedArrayBuffer` +
+  `Atomics.wait` over `rfvpReadAt`) with bounded 256 KiB LRU window caching and Content I/O
+  adaptive windowing. Multi-hundred-MB `.bin` archives and `.mpg`/`.wmv` movies are never
+  buffered wholesale into WASM memory.
 - Script discovery validates root `.hcb` and `.bch` binaries structurally and detects
   `sjis`/`gbk`/`utf8` automatically when `textEncoding` is `"auto"`. Loose override
   files (`graph/*`, etc.) match legacy Shift-JIS / GBK raw-byte equivalent names.

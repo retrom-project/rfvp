@@ -1,8 +1,10 @@
 // Retrom additions: MPL-2.0. Range transport only; no downloader or resource cache.
 import init, {WebEngine} from "../../build/retrom/pkg/rfvp_retrom.js";
+import {readDirectChunked} from "./direct-read.mjs";
 import {SaveStore} from "./save-store.mjs";
 
 let wasm, engine, canvas, ctx, store, state, data;
+let syncReaders = [], syncByFile = new Map();
 let usesGpu = false, gpuContextLost = false, lastWidth = 0, lastHeight = 0;
 let stopped = false, paused = false, frames = 0, timer = 0;
 let lastPresentedSeq = -1;
@@ -23,7 +25,43 @@ globalThis.rfvpWallTime = () => {
   ]);
 };
 
+function closeSyncReaders() {
+  for (const reader of syncReaders) {
+    try {
+      reader.close();
+    } catch {}
+  }
+  syncReaders = [];
+  syncByFile.clear();
+}
+
+async function attachSyncReaders(message) {
+  if (!message.syncClientURL || !Array.isArray(message.syncGroups) || !message.syncGroups.length) {
+    return;
+  }
+  const {createSyncGroupContentReader} = await import(/* @vite-ignore */ message.syncClientURL);
+  const indexByPath = new Map(message.files.map((file, index) => [file.path, index]));
+  for (const group of message.syncGroups) {
+    const reader = createSyncGroupContentReader({
+      files: group.files.map(({fileId, objectKey, sizeBytes}) => ({fileId, objectKey, sizeBytes})),
+      port: group.port,
+      buffer: group.buffer,
+      sessionId: group.sessionId,
+      channelId: group.channelId,
+      epoch: group.epoch,
+      l1BudgetBytes: group.l1BudgetBytes,
+    });
+    syncReaders.push(reader);
+    for (const entry of group.files) {
+      const index = indexByPath.get(entry.path);
+      if (index !== undefined) syncByFile.set(index, {reader, fileId: entry.fileId});
+    }
+  }
+}
+
 globalThis.rfvpReadAt = (id, offset, out) => {
+  const direct = syncByFile.get(id);
+  if (direct) return readDirectChunked(direct.reader, direct.fileId, offset, out);
   for (let copied = 0; copied < out.length;) {
     if (Atomics.load(state, 0) === -2) throw new Error("RFVP_READ_ABORTED");
     const length = Math.min(out.length - copied, data.length);
@@ -37,15 +75,6 @@ globalThis.rfvpReadAt = (id, offset, out) => {
     copied += length;
   }
   return out.length;
-};
-
-globalThis.rfvpPrefetchRanges = (fileIds, offsets, lengths) => {
-  if (!fileIds || fileIds.length === 0) return;
-  const ranges = [];
-  for (let i = 0; i < fileIds.length; i++) {
-    ranges.push({file: fileIds[i], offset: offsets[i], length: lengths[i]});
-  }
-  post({type: "prefetch", ranges});
 };
 
 globalThis.rfvpSaveWrite = (path, bytes, isUserSave = false) => {
@@ -137,6 +166,7 @@ function stepFrame(now) {
     if (code !== 0) {
       engine.flush_global_save();
       stopped = true;
+      closeSyncReaders();
       post({type: "status", ...store.status(), frames});
       post({type: "exit"});
       return;
@@ -153,13 +183,17 @@ function stepFrame(now) {
 function fail(error) {
   stopped = true;
   clearTimeout(timer);
+  closeSyncReaders();
   post({type: "failure", error: String(error?.stack || error)});
 }
 
 async function start(message) {
   state = new Int32Array(message.shared, 0, 4);
   data = new Uint8Array(message.shared, 16);
-  wasm = await init({module_or_path: message.wasmURL});
+  [wasm] = await Promise.all([
+    init({module_or_path: message.wasmURL}),
+    attachSyncReaders(message),
+  ]);
   store = new SaveStore(message.identity, message.restore);
   canvas = message.canvas;
   engine = new WebEngine(
@@ -228,6 +262,7 @@ async function start(message) {
   if (code !== 0) {
     engine.flush_global_save();
     stopped = true;
+    closeSyncReaders();
     post({type: "exit"});
   } else if (!stopped) {
     nextFrameDeadline = performance.now();
@@ -295,6 +330,7 @@ globalThis.onmessage = async event => {
       case "close":
         stopped = true;
         clearTimeout(timer);
+        closeSyncReaders();
         engine?.release_all_inputs();
         engine?.flush_global_save();
         engine?.free();
