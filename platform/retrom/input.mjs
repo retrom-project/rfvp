@@ -1,5 +1,5 @@
 // Retrom additions: MPL-2.0.
-export function attachInput(canvas, send, gesture) {
+export function attachInput(canvas, send, gesture, inputGate = null) {
   const bindings = [];
   const listen = (target, name, handler, options) => {
     target.addEventListener(name, handler, options);
@@ -33,8 +33,22 @@ export function attachInput(canvas, send, gesture) {
           } catch {}
         }
         gesture();
+        if (inputGate && !inputGate.allowPointerDown(event.button)) {
+          event.preventDefault();
+          return;
+        }
+      } else if (type === "pointerup") {
+        if (inputGate && !inputGate.allowPointerUp(event.button)) {
+          event.preventDefault();
+          return;
+        }
+      } else if (inputGate && !inputGate.allowPointerMove()) {
+        event.preventDefault();
+        return;
       }
-      send({kind: "cursor", x, y, inside});
+      if (type !== "pointerup" || !inputGate?.isBusy()) {
+        send({kind: "cursor", x, y, inside});
+      }
       if (type !== "pointermove") {
         send({kind: "pointer", button: event.button, pressed: type === "pointerdown"});
       }
@@ -42,13 +56,18 @@ export function attachInput(canvas, send, gesture) {
     });
   }
   listen(canvas, "pointerenter", event => {
+    if (inputGate && !inputGate.allowPointerMove()) return;
     const [x, y] = point(event);
     send({kind: "cursor", x, y, inside: true});
   });
   listen(canvas, "pointerleave", () => {
+    if (inputGate && !inputGate.allowPointerMove()) return;
     send({kind: "cursor_leave"});
   });
-  const release = () => send({kind: "release"});
+  const release = () => {
+    inputGate?.reset();
+    send({kind: "release"});
+  };
   listen(canvas, "pointercancel", release);
   listen(window, "blur", release);
   listen(canvas, "contextmenu", event => event.preventDefault());
@@ -56,6 +75,10 @@ export function attachInput(canvas, send, gesture) {
     canvas,
     "wheel",
     event => {
+      if (inputGate && !inputGate.allowWheel()) {
+        event.preventDefault();
+        return;
+      }
       const [x, y, inside] = point(event);
       send({kind: "cursor", x, y, inside});
       // Match winit LineDelta convention: scrolling up (deltaY < 0) produces positive wheel value.
@@ -71,7 +94,16 @@ export function attachInput(canvas, send, gesture) {
     listen(window, type, event => {
       if (event.isComposing || event.metaKey || !event.code) return;
       const pressed = type === "keydown";
-      if (pressed) gesture();
+      if (pressed) {
+        gesture();
+        if (inputGate && !inputGate.allowKeyDown(event.code)) {
+          event.preventDefault();
+          return;
+        }
+      } else if (inputGate && !inputGate.allowKeyUp(event.code)) {
+        event.preventDefault();
+        return;
+      }
       send({kind: "key", code: event.code, pressed, repeat: Boolean(event.repeat)});
       event.preventDefault();
     });
@@ -120,13 +152,17 @@ export function attachInput(canvas, send, gesture) {
       if (!gamepadHeld.has(code)) {
         gamepadHeld.add(code);
         gesture();
-        send({kind: "key", code, pressed: true, repeat: false});
+        if (!inputGate || inputGate.allowKeyDown(`gp:${code}`)) {
+          send({kind: "key", code, pressed: true, repeat: false});
+        }
       }
     }
     for (const code of [...gamepadHeld]) {
       if (!next.has(code)) {
         gamepadHeld.delete(code);
-        send({kind: "key", code, pressed: false, repeat: false});
+        if (!inputGate || inputGate.allowKeyUp(`gp:${code}`)) {
+          send({kind: "key", code, pressed: false, repeat: false});
+        }
       }
     }
     gamepadTimer = window.setTimeout(pollGamepads, next.size > 0 || pads?.some(Boolean) ? 16 : 250);

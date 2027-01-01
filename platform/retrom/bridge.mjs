@@ -1,6 +1,7 @@
 // Retrom additions: MPL-2.0. All game bytes arrive through the host's bounded reader.
 import {attachInput} from "./input.mjs";
 import {openAudio} from "./audio.mjs";
+import {createInputGate} from "./io-guard.mjs";
 
 export const abi = "rfvp-host-v1";
 const SYNC_GROUP_MAX_FILES = 128;
@@ -231,10 +232,12 @@ export async function create(options) {
       }),
     ]);
     audio = await openAudio(options.audioWorkletURL);
+    const inputGate = createInputGate(state);
     disposeInput = attachInput(
       canvas,
-      input => notify("input", {input}),
+      input => notify("input", {input, ioEpoch: inputGate.epoch()}),
       () => audio.resume().catch(failure),
+      inputGate,
     );
     const offscreen = canvas.transferControlToOffscreen();
     const transfer = [

@@ -1,9 +1,10 @@
 // Retrom additions: MPL-2.0. Range transport only; no downloader or resource cache.
 import init, {WebEngine} from "../../build/retrom/pkg/rfvp_retrom.js";
-import {readDirectChunked} from "./direct-read.mjs";
+import {readDirectChunked, tryReadDirectChunked} from "./direct-read.mjs";
 import {SaveStore} from "./save-store.mjs";
+import {createWorkerIoGuard} from "./io-guard.mjs";
 
-let wasm, engine, canvas, ctx, store, state, data;
+let wasm, engine, canvas, ctx, store, state, data, ioGuard;
 let syncReaders = [], syncByFile = new Map();
 let usesGpu = false, gpuContextLost = false, lastWidth = 0, lastHeight = 0;
 let stopped = false, paused = false, frames = 0, timer = 0;
@@ -12,7 +13,7 @@ let nextFrameDeadline = 0;
 const FRAME_INTERVAL_MS = 1000 / 60;
 
 const post = value => globalThis.postMessage(value);
-globalThis.rfvpNowMs = () => performance.now();
+globalThis.rfvpNowMs = () => (ioGuard ? ioGuard.virtualNow() : performance.now());
 globalThis.rfvpWallTime = () => {
   const d = new Date();
   return new Uint16Array([
@@ -61,20 +62,28 @@ async function attachSyncReaders(message) {
 
 globalThis.rfvpReadAt = (id, offset, out) => {
   const direct = syncByFile.get(id);
-  if (direct) return readDirectChunked(direct.reader, direct.fileId, offset, out);
-  for (let copied = 0; copied < out.length;) {
-    if (Atomics.load(state, 0) === -2) throw new Error("RFVP_READ_ABORTED");
-    const length = Math.min(out.length - copied, data.length);
-    Atomics.store(state, 0, 1);
-    post({type: "read", file: id, offset: offset + copied, length});
-    while (Atomics.load(state, 0) === 1) Atomics.wait(state, 0, 1);
-    if (Atomics.load(state, 0) !== 2 || Atomics.load(state, 1) !== length) {
-      throw new Error("RFVP_READ_FAILED");
-    }
-    out.set(data.subarray(0, length), copied);
-    copied += length;
+  if (direct) {
+    const hot = tryReadDirectChunked(direct.reader, direct.fileId, offset, out);
+    if (hot !== null) return hot;
+    const readDirect = () => readDirectChunked(direct.reader, direct.fileId, offset, out);
+    return ioGuard ? ioGuard.withBlockingRead(readDirect) : readDirect();
   }
-  return out.length;
+  const readFallback = () => {
+    for (let copied = 0; copied < out.length;) {
+      if (Atomics.load(state, 0) === -2) throw new Error("RFVP_READ_ABORTED");
+      const length = Math.min(out.length - copied, data.length);
+      Atomics.store(state, 0, 1);
+      post({type: "read", file: id, offset: offset + copied, length});
+      while (Atomics.load(state, 0) === 1) Atomics.wait(state, 0, 1);
+      if (Atomics.load(state, 0) !== 2 || Atomics.load(state, 1) !== length) {
+        throw new Error("RFVP_READ_FAILED");
+      }
+      out.set(data.subarray(0, length), copied);
+      copied += length;
+    }
+    return out.length;
+  };
+  return ioGuard ? ioGuard.withBlockingRead(readFallback) : readFallback();
 };
 
 globalThis.rfvpSaveWrite = (path, bytes, isUserSave = false) => {
@@ -151,21 +160,28 @@ function scheduleNextFrame() {
   timer = setTimeout(() => stepFrame(performance.now()), delay);
 }
 
-function stepFrame(now) {
+function stepFrame() {
   if (stopped || paused || gpuContextLost) return;
   try {
-    const code = engine.step(now);
-    if (usesGpu && engine.is_gpu_context_lost()) {
-      gpuContextLost = true;
-      clearTimeout(timer);
-      return;
+    ioGuard.enterStep();
+    let code = 0;
+    try {
+      code = engine.step(ioGuard.virtualNow());
+      if (usesGpu && engine.is_gpu_context_lost()) {
+        gpuContextLost = true;
+        clearTimeout(timer);
+        return;
+      }
+      presentFrame();
+      frames += 1;
+      post({type: "status", ...store.status(), frames});
+    } finally {
+      ioGuard.leaveStep();
     }
-    presentFrame();
-    frames += 1;
-    post({type: "status", ...store.status(), frames});
     if (code !== 0) {
       engine.flush_global_save();
       stopped = true;
+      ioGuard?.reset();
       closeSyncReaders();
       post({type: "status", ...store.status(), frames});
       post({type: "exit"});
@@ -183,6 +199,7 @@ function stepFrame(now) {
 function fail(error) {
   stopped = true;
   clearTimeout(timer);
+  ioGuard?.reset();
   closeSyncReaders();
   post({type: "failure", error: String(error?.stack || error)});
 }
@@ -190,6 +207,7 @@ function fail(error) {
 async function start(message) {
   state = new Int32Array(message.shared, 0, 4);
   data = new Uint8Array(message.shared, 16);
+  ioGuard = createWorkerIoGuard(state);
   [wasm] = await Promise.all([
     init({module_or_path: message.wasmURL}),
     attachSyncReaders(message),
@@ -255,9 +273,15 @@ async function start(message) {
     };
   }
 
-  const code = engine.step(performance.now());
-  presentFrame();
-  frames += 1;
+  ioGuard.enterStep();
+  let code = 0;
+  try {
+    code = engine.step(ioGuard.virtualNow());
+    presentFrame();
+    frames += 1;
+  } finally {
+    ioGuard.leaveStep();
+  }
   post({type: "started", ...store.status(), frames});
   if (code !== 0) {
     engine.flush_global_save();
@@ -270,18 +294,19 @@ async function start(message) {
   }
 }
 
-function applyInput(input) {
+function applyInput(input, ioEpoch) {
   if (stopped || !engine) return;
+  const stale = ioGuard?.isStaleEpoch(ioEpoch);
   if (input.kind === "cursor") {
-    engine.set_cursor(input.x, input.y, Boolean(input.inside));
+    if (!stale) engine.set_cursor(input.x, input.y, Boolean(input.inside));
   } else if (input.kind === "cursor_leave") {
-    engine.set_cursor_leave();
+    if (!stale) engine.set_cursor_leave();
   } else if (input.kind === "pointer") {
-    engine.set_pointer_button(input.button, Boolean(input.pressed));
+    if (!stale || !input.pressed) engine.set_pointer_button(input.button, Boolean(input.pressed));
   } else if (input.kind === "wheel") {
-    engine.wheel(input.delta);
+    if (!stale) engine.wheel(input.delta);
   } else if (input.kind === "key") {
-    engine.set_key(input.code, Boolean(input.pressed), Boolean(input.repeat));
+    if (!stale || !input.pressed) engine.set_key(input.code, Boolean(input.pressed), Boolean(input.repeat));
   } else if (input.kind === "release") {
     engine.release_all_inputs();
   }
@@ -297,7 +322,7 @@ globalThis.onmessage = async event => {
     let value;
     switch (message.type) {
       case "input":
-        applyInput(message.input);
+        applyInput(message.input, message.ioEpoch);
         break;
       case "pause":
         paused = true;
@@ -330,6 +355,7 @@ globalThis.onmessage = async event => {
       case "close":
         stopped = true;
         clearTimeout(timer);
+        ioGuard?.reset();
         closeSyncReaders();
         engine?.release_all_inputs();
         engine?.flush_global_save();
